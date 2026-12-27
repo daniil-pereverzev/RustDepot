@@ -11,11 +11,12 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#pterodactyl">Pterodactyl</a> ·
   <a href="docs/admin-guide.md">Admin guide</a> ·
+  <a href="docs/assets/banners">Banners</a> ·
   <a href="https://github.com/daniil-pereverzev/RustDepot/releases">Releases</a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Rust-1.94%2B-fc8d16?style=flat-square&amp;logo=rust" alt="Rust 1.94+">
+  <img src="https://img.shields.io/badge/Rust-1.88%2B-fc8d16?style=flat-square&amp;logo=rust" alt="Rust 1.88+">
   <img src="https://img.shields.io/badge/Telegram-Bot_API-338abd?style=flat-square&amp;logo=telegram" alt="Telegram Bot API">
   <img src="https://img.shields.io/badge/SQLite-WAL-52669b?style=flat-square&amp;logo=sqlite" alt="SQLite WAL">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-c66a37?style=flat-square" alt="MIT license"></a>
@@ -38,7 +39,7 @@ Telegram delivers the files. SQLite keeps the catalog, settings and file referen
 
 Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot`. Have your own numeric Telegram user ID handy for `OWNER_ID`.
 
-With **Rust 1.94+** installed, clone the repository.
+With **Rust 1.88+** installed, clone the repository.
 
 ```sh
 git clone https://github.com/daniil-pereverzev/RustDepot.git
@@ -89,8 +90,18 @@ Use the [backup guide](docs/backups.md) to copy a running database safely. Teleg
 </p>
 
 <p align="center">
+  <a href="https://t.me/Zil6n"><img src="docs/assets/pereverzev.svg" width="198" alt="Made by pereverzev"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/daniil-pereverzev"><img src="https://img.shields.io/badge/GitHub-pereverzev-009393?style=flat-square&amp;logo=github&amp;logoColor=white" alt="GitHub · pereverzev"></a>
+  <a href="https://t.me/Zil6n"><img src="https://img.shields.io/badge/Telegram-@Zil6n-238ac1?style=flat-square&amp;logo=telegram&amp;logoColor=white" alt="Telegram · @Zil6n"></a>
+</p>
+
+<p align="center">
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="SECURITY.md">Security</a> ·
-  <a href="LICENSE">MIT License</a>
+  <a href="SECURITY.md">Security</a>
+  <br>
+  <sub>Copyright © 2026 pereverzev · <a href="LICENSE">MIT License</a></sub>
 </p>
