@@ -26,6 +26,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo test --all-targets --locked
+      - name: Test release notes generator
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
   build:
     name: Build (${{ matrix.target }})
@@ -77,6 +79,40 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out history for release notes
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Generate structured release notes
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PREV=""
+          if PREV=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null); then
+            :
+          else
+            PREV=""
+          fi
+          CODENAME=""
+          # Only annotated tags carry a release codename. For lightweight tags
+          # %(contents:subject) would be the commit subject, so do not read it.
+          if [ "$(git cat-file -t "$TAG")" = "tag" ]; then
+            CODENAME=$(git tag -l --format='%(contents:subject)' "$TAG")
+            if [ "$CODENAME" = "$TAG" ]; then
+              CODENAME=""
+            fi
+          fi
+          ARGS=(--tag "$TAG" --repo "$REPO" --out RELEASE_NOTES.md --github-output)
+          if [ -n "$PREV" ]; then
+            ARGS+=(--prev-tag "$PREV")
+          fi
+          if [ -n "$CODENAME" ]; then
+            ARGS+=(--codename "$CODENAME")
+          fi
+          python3 scripts/release-notes.py "${ARGS[@]}"
       - name: Download package artifacts
         uses: actions/download-artifact@v4
         with:
@@ -87,6 +123,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
+          name: ${{ steps.notes.outputs.name }}
+          body_path: RELEASE_NOTES.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true

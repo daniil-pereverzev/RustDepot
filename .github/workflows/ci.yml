@@ -35,6 +35,8 @@ jobs:
         run: cargo check --all-targets
       - name: Run tests
         run: cargo test --all-targets
+      - name: Test release notes generator
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
   deny:
     name: Dependency advisories and licenses
