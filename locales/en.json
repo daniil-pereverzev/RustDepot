@@ -100,7 +100,7 @@
   "dialog.banner_saved": "Banner updated.",
   "dialog.banner_cleared": "Banner removed.",
   "dialog.file_added": "File attached.",
-  "dialog.icon_pick_prompt": "Choose an icon:",
+  "dialog.icon_pick_prompt": "Choose an icon, or send a custom emoji directly in the chat:",
   "dialog.icon_clear": "🚫 No icon",
   "dialog.icon_assigned": "Icon updated.",
   "admin.title": "<b>Admin panel</b>",
@@ -203,5 +203,10 @@
   "admin.no_categories": "No categories linked to this material.",
   "admin.replace_file": "✎ Replace",
   "dialog.file_replace_prompt": "Send the new file to replace the attached one:",
-  "dialog.file_replaced": "File replaced."
+  "dialog.file_replaced": "File replaced.",
+  "admin.category_banner_upload": "🖼 Set banner",
+  "admin.category_banner_replace": "🖼 Replace banner",
+  "admin.category_banner_clear": "🗑 Remove banner",
+  "admin.banner_cleared": "Category banner removed — the general banner is used now.",
+  "dialog.category_banner_prompt": "Send a photo to use as this category's banner. It replaces the current banner; without one the general banner is used. /cancel to abort."
 }

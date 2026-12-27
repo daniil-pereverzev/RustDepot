@@ -130,6 +130,35 @@ pub async fn set_hidden(pool: &SqlitePool, actor_id: i64, id: i64, hidden: bool)
     Ok(())
 }
 
+/// Set or clear a category banner. `None` clears it, so the category falls
+/// back to the instance-wide banner. The file_id is a Telegram reference;
+/// no file bytes touch the server.
+pub async fn set_banner(
+    pool: &SqlitePool,
+    actor_id: i64,
+    id: i64,
+    file_id: Option<&str>,
+) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    CategoryRepo::require(&mut conn, id).await?;
+    CategoryRepo::set_banner(&mut conn, id, file_id).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        if file_id.is_some() {
+            "category.set_banner"
+        } else {
+            "category.clear_banner"
+        },
+        &id.to_string(),
+        "ok",
+        "",
+    )
+    .await;
+    Ok(())
+}
+
 pub async fn set_icon(
     pool: &SqlitePool,
     actor_id: i64,

@@ -42,7 +42,9 @@ pub enum DialogState {
     AdminAdd,
     /// Admin is entering a new value for a setting.
     SettingEdit,
-    /// Admin is sending a banner photo.
+    /// Admin is sending a banner photo for a category.
+    CategoryBannerUpload,
+    /// Admin is sending a banner photo for the instance-wide menu banner.
     BannerUpload,
 }
 
@@ -172,6 +174,12 @@ pub struct IdData {
 pub struct ReplaceFileData {
     pub material_id: i64,
     pub file_id: i64,
+}
+
+/// Payload for the category banner upload dialog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryBannerData {
+    pub category_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

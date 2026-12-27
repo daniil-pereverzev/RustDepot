@@ -140,6 +140,8 @@ impl TestBot {
         self.mock_method("sendPhoto", photo_message_result()).await;
         self.mock_method("sendDocument", document_message_result())
             .await;
+        self.mock_method("editMessageMedia", photo_message_result())
+            .await;
     }
 
     /// All requests received by the mock so far.
@@ -207,5 +209,29 @@ pub fn text_update(user_id: i64, text: &str) -> String {
 pub fn callback_update(user_id: i64, data: &str) -> String {
     format!(
         r#"{{"update_id":2,"callback_query":{{"id":"cb-{data}","from":{{"id":{user_id},"is_bot":false,"first_name":"Test"}},"message":{{"message_id":10,"date":1700000000,"chat":{{"id":{user_id},"type":"private"}},"text":"menu"}},"chat_instance":"ci","data":"{data}"}}}}"#
+    )
+}
+
+/// Update JSON: private photo message from a user (largest size last, as
+/// telegram sends them).
+pub fn photo_update(user_id: i64, file_id: &str) -> String {
+    format!(
+        r#"{{"update_id":3,"message":{{"message_id":11,"date":1700000000,"chat":{{"id":{user_id},"type":"private"}},"from":{{"id":{user_id},"is_bot":false,"first_name":"Test"}},"photo":[{{"file_id":"small","file_unique_id":"su1","width":90,"height":90}},{{"file_id":"{file_id}","file_unique_id":"u-{file_id}","width":800,"height":800}}]}}}}"#
+    )
+}
+
+/// Update JSON: text message carrying a custom emoji entity (what a client
+/// sends when the user picks a custom emoji from a pack).
+pub fn custom_emoji_text_update(user_id: i64, emoji_id: &str) -> String {
+    format!(
+        r#"{{"update_id":4,"message":{{"message_id":12,"date":1700000000,"chat":{{"id":{user_id},"type":"private"}},"from":{{"id":{user_id},"is_bot":false,"first_name":"Test"}},"text":"🔥","entities":[{{"type":"custom_emoji","offset":0,"length":2,"custom_emoji_id":"{emoji_id}"}}]}}}}"#
+    )
+}
+
+/// Update JSON: callback query on a bot PHOTO message, so navigation targets
+/// the caption/media (editMessageMedia) instead of the text.
+pub fn callback_update_on_photo(user_id: i64, data: &str) -> String {
+    format!(
+        r#"{{"update_id":5,"callback_query":{{"id":"cb-{data}","from":{{"id":{user_id},"is_bot":false,"first_name":"Test"}},"message":{{"message_id":10,"date":1700000000,"chat":{{"id":{user_id},"type":"private"}},"photo":[{{"file_id":"p1","file_unique_id":"pu1","width":10,"height":10}}]}},"chat_instance":"ci","data":"{data}"}}}}"#
     )
 }

@@ -7,9 +7,10 @@ use std::time::Duration;
 use telers::Bot;
 use telers::errors::{SessionErrorKind, TelegramErrorKind};
 use telers::methods::{
-    AnswerCallbackQuery, EditMessageCaption, EditMessageText, SendDocument, SendMessage, SendPhoto,
+    AnswerCallbackQuery, EditMessageCaption, EditMessageMedia, EditMessageText, SendDocument,
+    SendMessage, SendPhoto,
 };
-use telers::types::{InlineKeyboardMarkup, InputFile, ReplyMarkup};
+use telers::types::{InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, ReplyMarkup};
 
 use crate::bot::app_state::AppState;
 
@@ -20,7 +21,9 @@ pub enum Target {
     New,
     /// Edit the text of an existing message.
     EditText(i64),
-    /// Edit the caption of an existing photo message (banner menu).
+    /// The callback message is a photo message. A photo view swaps banner,
+    /// caption and buttons in one message via editMessageMedia; a text view
+    /// edits only the caption (photo stays).
     EditCaption(i64),
 }
 
@@ -158,6 +161,11 @@ async fn try_send(
     match target {
         Target::New => send_new(bot, chat_id, view).await,
         Target::EditText(message_id) => {
+            if view.photo.is_some() {
+                // A text message cannot be edited into a media message;
+                // deliver the banner screen as a new message instead.
+                return send_new(bot, chat_id, view).await;
+            }
             bot.send(
                 EditMessageText::new()
                     .chat_id(chat_id)
@@ -170,15 +178,39 @@ async fn try_send(
             Ok(())
         }
         Target::EditCaption(message_id) => {
-            bot.send(
-                EditMessageCaption::new()
-                    .chat_id(chat_id)
-                    .message_id(message_id)
-                    .caption(view.text.clone())
-                    .parse_mode("HTML")
-                    .reply_markup_option(view.markup.clone()),
-            )
-            .await?;
+            match &view.photo {
+                // Photo message + photo view: swap banner, caption and
+                // buttons in ONE message via editMessageMedia. This is what
+                // makes category-to-category navigation (and "back")
+                // single-message.
+                Some(photo) => {
+                    let media = InputMedia::Photo(
+                        InputMediaPhoto::new(InputFile::id(photo.clone()))
+                            .caption(view.text.clone())
+                            .parse_mode("HTML"),
+                    );
+                    bot.send(
+                        EditMessageMedia::new(media)
+                            .chat_id(chat_id)
+                            .message_id(message_id)
+                            .reply_markup_option(view.markup.clone()),
+                    )
+                    .await?;
+                }
+                // Photo message + text view: keep the photo, replace the
+                // caption and buttons (existing behavior).
+                None => {
+                    bot.send(
+                        EditMessageCaption::new()
+                            .chat_id(chat_id)
+                            .message_id(message_id)
+                            .caption(view.text.clone())
+                            .parse_mode("HTML")
+                            .reply_markup_option(view.markup.clone()),
+                    )
+                    .await?;
+                }
+            }
             Ok(())
         }
     }

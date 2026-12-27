@@ -9,7 +9,7 @@ use telers::types::MessageText;
 use crate::bot::Ctx;
 use crate::bot::app_state::AppState;
 use crate::bot::callback::Callback;
-use crate::bot::keyboards::{CTX_MENU, cb, ctx_category};
+use crate::bot::keyboards::{CTX_MENU, MAIN_MENU_PAGE_SIZE, cb, ctx_category};
 use crate::bot::navigation::{self, Target, View};
 use crate::bot::states::{DialogState, SearchData};
 use crate::database::repositories::categories::CategoryRepo;
@@ -57,15 +57,21 @@ pub async fn show_main_menu(
     page: u32,
 ) -> Result<()> {
     let settings = ctx.settings().await?;
+    // The main menu has its own page size (2 columns x 5 rows), independent
+    // of the general page_size setting, so all default model categories fit
+    // on one page; the pager appears only when there are more.
     let (categories, page_info) =
-        catalog::root_categories(&app.pool, page, settings.page_size).await?;
+        catalog::root_categories(&app.pool, page, MAIN_MENU_PAGE_SIZE).await?;
     let r = ctx.renderer();
     let kb = ctx.kb();
     let markup = kb.main_menu(&settings, &categories, &page_info);
     let text = r.main_menu(&settings);
-    let view = match (&settings.banner_file_id, target) {
-        (Some(banner), Target::New) => View::photo(banner.clone(), text, Some(markup)),
-        _ => View::text(text, Some(markup)),
+    // Render the banner on every show, not only the first send: navigating
+    // back to the menu from a banner screen restores the general banner in
+    // the same message via editMessageMedia.
+    let view = match &settings.banner_file_id {
+        Some(banner) => View::photo(banner.clone(), text, Some(markup)),
+        None => View::text(text, Some(markup)),
     };
     navigation::show(app, bot, chat_id, target, view)
         .await
@@ -186,7 +192,19 @@ async fn show_category(
     let kb = ctx.kb();
     let text = r.category_view(&category, &breadcrumbs, subs_info.total, mats_info.total);
     let markup = kb.category_view(&category, &subs, &subs_info, &mats, &mats_info);
-    navigation::show(app, bot, chat_id, target, View::text(text, Some(markup)))
+    // Banner resolution: the category's own banner wins; without one the
+    // instance-wide banner is used; with neither the screen stays text-only.
+    // On photo messages navigation swaps banner+caption+buttons in one
+    // message via editMessageMedia, so "back" restores the previous screen.
+    let banner = category
+        .banner_file_id
+        .clone()
+        .or_else(|| settings.banner_file_id.clone());
+    let view = match banner {
+        Some(file_id) => View::photo(file_id, text, Some(markup)),
+        None => View::text(text, Some(markup)),
+    };
+    navigation::show(app, bot, chat_id, target, view)
         .await
         .map_err(tg)
 }

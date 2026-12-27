@@ -82,6 +82,9 @@ pub struct Category {
     pub description: String,
     /// Telegram custom emoji id (TEXT), if assigned.
     pub icon_emoji_id: Option<String>,
+    /// Banner image Telegram `file_id` (TEXT); NULL = use the instance-wide
+    /// banner from settings.
+    pub banner_file_id: Option<String>,
     pub position: i64,
     pub is_hidden: bool,
     pub created_at: i64,
@@ -201,6 +204,7 @@ pub struct CategoryAdminView {
     pub name: String,
     pub description: String,
     pub icon_emoji_id: Option<String>,
+    pub banner_file_id: Option<String>,
     pub position: i64,
     pub is_hidden: bool,
     pub children_count: i64,

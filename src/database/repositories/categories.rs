@@ -117,6 +117,22 @@ impl CategoryRepo {
         Ok(())
     }
 
+    /// Set or clear the category banner (Telegram file_id). NULL clears it,
+    /// making the category fall back to the instance-wide banner.
+    pub async fn set_banner(
+        conn: &mut SqliteConnection,
+        id: i64,
+        file_id: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE categories SET banner_file_id = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(id)
+            .bind(file_id)
+            .bind(now_unix())
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     async fn update_field(
         conn: &mut SqliteConnection,
         id: i64,
@@ -180,12 +196,12 @@ impl CategoryRepo {
     /// All ancestors of `id`, root first (recursive CTE).
     pub async fn ancestors(conn: &mut SqliteConnection, id: i64) -> Result<Vec<Category>> {
         let rows = sqlx::query_as::<_, Category>(
-            "WITH RECURSIVE anc (id, parent_id, name, description, icon_emoji_id, position, is_hidden, created_at, updated_at, depth) AS (\
+            "WITH RECURSIVE anc (id, parent_id, name, description, icon_emoji_id, position, is_hidden, created_at, updated_at, banner_file_id, depth) AS (\
                  SELECT c.*, 0 FROM categories c WHERE c.id = ?1 \
                  UNION ALL \
                  SELECT p.*, a.depth + 1 FROM categories p JOIN anc a ON p.id = a.parent_id\
              ) \
-             SELECT id, parent_id, name, description, icon_emoji_id, position, is_hidden, created_at, updated_at \
+             SELECT id, parent_id, name, description, icon_emoji_id, position, is_hidden, created_at, updated_at, banner_file_id \
              FROM anc ORDER BY depth DESC",
         )
         .bind(id)
@@ -250,7 +266,7 @@ impl CategoryRepo {
     /// All categories with aggregated counters for the admin panel.
     pub async fn list_admin_views(conn: &mut SqliteConnection) -> Result<Vec<CategoryAdminView>> {
         Ok(sqlx::query_as::<_, CategoryAdminView>(
-            "SELECT c.id, c.parent_id, c.name, c.description, c.icon_emoji_id, c.position, c.is_hidden, \
+            "SELECT c.id, c.parent_id, c.name, c.description, c.icon_emoji_id, c.banner_file_id, c.position, c.is_hidden, \
                 (SELECT COUNT(*) FROM categories ch WHERE ch.parent_id = c.id) AS children_count, \
                 (SELECT COUNT(*) FROM material_categories mc WHERE mc.category_id = c.id) AS materials_count \
              FROM categories c ORDER BY c.position, c.id",

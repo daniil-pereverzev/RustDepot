@@ -549,3 +549,139 @@ async fn demoted_admin_dialog_input_is_denied() {
         .unwrap();
     assert!(dialog.is_none(), "denied dialog must be cleared");
 }
+
+#[tokio::test]
+async fn icon_assignment_by_sent_custom_emoji() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let category_id = {
+        let mut conn = t.db.conn().await;
+        CategoryRepo::create(&mut conn, None, "Wiz", "", 10)
+            .await
+            .unwrap()
+            .id
+    };
+
+    let mut d = t.dispatcher();
+    // Owner opens the icon picker for the category.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_cicon.{category_id}")),
+    )
+    .await;
+    let record = rustdepot::services::dialogs::get(&t.db.pool, OWNER_ID)
+        .await
+        .unwrap()
+        .expect("icon pick dialog stored");
+    assert_eq!(
+        record.state,
+        rustdepot::bot::states::DialogState::IconPick.as_str()
+    );
+
+    // Owner sends a custom emoji directly in the chat: its id is assigned
+    // without walking the registry grid.
+    t.feed(
+        &mut d,
+        &custom_emoji_text_update(OWNER_ID, "8210864613852446709"),
+    )
+    .await;
+
+    let mut conn = t.db.conn().await;
+    let cat = CategoryRepo::require(&mut conn, category_id).await.unwrap();
+    assert_eq!(
+        cat.icon_emoji_id.as_deref(),
+        Some("8210864613852446709"),
+        "sent custom emoji id stored verbatim as TEXT"
+    );
+    drop(conn);
+    assert!(
+        rustdepot::services::dialogs::get(&t.db.pool, OWNER_ID)
+            .await
+            .unwrap()
+            .is_none(),
+        "dialog cleared after assignment"
+    );
+}
+
+#[tokio::test]
+async fn category_banner_upload_and_media_navigation_in_one_message() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let category_id = {
+        let mut conn = t.db.conn().await;
+        CategoryRepo::create(&mut conn, None, "Wiz", "", 10)
+            .await
+            .unwrap()
+            .id
+    };
+    // Instance-wide banner: the fallback for categories without their own.
+    rustdepot::services::settings::set(
+        &t.db.pool,
+        rustdepot::domain::settings::keys::BANNER_FILE_ID,
+        "general_banner",
+    )
+    .await
+    .unwrap();
+    rustdepot::services::settings::set(
+        &t.db.pool,
+        rustdepot::domain::settings::keys::BANNER_KIND,
+        "photo",
+    )
+    .await
+    .unwrap();
+
+    let mut d = t.dispatcher();
+    // Owner opens the category banner dialog and uploads a photo.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_cbanner.{category_id}")),
+    )
+    .await;
+    t.feed(&mut d, &photo_update(OWNER_ID, "cat_banner_file"))
+        .await;
+
+    {
+        let mut conn = t.db.conn().await;
+        let cat = CategoryRepo::require(&mut conn, category_id).await.unwrap();
+        assert_eq!(
+            cat.banner_file_id.as_deref(),
+            Some("cat_banner_file"),
+            "banner file_id stored on the category"
+        );
+    }
+
+    // User opens the category from the banner menu: a single editMessageMedia
+    // swaps banner + caption + buttons, using the category's own banner.
+    t.feed(
+        &mut d,
+        &callback_update_on_photo(USER_ID, &format!("rd.cat.{category_id}.0.0")),
+    )
+    .await;
+    let edits = t.bodies_for("editMessageMedia").await;
+    let last = edits
+        .last()
+        .expect("category screen edited via editMessageMedia");
+    assert!(
+        last.contains("cat_banner_file"),
+        "category banner used: {last}"
+    );
+    assert!(
+        last.contains("inline_keyboard"),
+        "buttons travel in the same edit: {last}"
+    );
+
+    // Back to the main menu: the SAME message is edited back to the general
+    // banner (no new message floods the chat).
+    t.feed(&mut d, &callback_update_on_photo(USER_ID, "rd.menu.0"))
+        .await;
+    let edits = t.bodies_for("editMessageMedia").await;
+    let last = edits.last().expect("main menu edited via editMessageMedia");
+    assert!(
+        last.contains("general_banner"),
+        "general banner restored on back: {last}"
+    );
+    assert!(
+        last.contains("inline_keyboard"),
+        "menu buttons in the same edit: {last}"
+    );
+}

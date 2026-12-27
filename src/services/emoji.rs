@@ -54,6 +54,47 @@ pub async fn import(
     Ok(count)
 }
 
+/// Register a custom emoji id that arrived inside a real telegram message
+/// entity (an admin sent the emoji itself into the chat). Telegram
+/// authenticates entity ids, so such an id is genuine even when its sticker
+/// set was never imported; registering it keeps the "no invented ids"
+/// invariant (ids only ever enter via telegram) while letting admins assign
+/// icons from any pack by sending the emoji directly. Already-registered ids
+/// are left untouched (a later pack import updates their set name).
+pub async fn register_sent(pool: &SqlitePool, actor_id: i64, custom_emoji_id: &str) -> Result<()> {
+    // Custom emoji ids are numeric strings; reject anything else up front.
+    if custom_emoji_id.is_empty()
+        || custom_emoji_id.len() > 32
+        || !custom_emoji_id.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(AppError::validation("invalid custom emoji id"));
+    }
+    let mut conn = pool.acquire().await?;
+    if EmojiRepo::get(&mut conn, custom_emoji_id).await?.is_some() {
+        return Ok(());
+    }
+    EmojiRepo::upsert_many(
+        &mut conn,
+        "(sent in chat)",
+        &[NewEmoji {
+            custom_emoji_id: custom_emoji_id.to_string(),
+            fallback_emoji: None,
+        }],
+    )
+    .await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "emoji.register_sent",
+        custom_emoji_id,
+        "ok",
+        "",
+    )
+    .await;
+    Ok(())
+}
+
 pub async fn set_label(
     pool: &SqlitePool,
     actor_id: i64,

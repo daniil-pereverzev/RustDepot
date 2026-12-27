@@ -39,6 +39,29 @@ pub fn ctx_search(page: u32) -> String {
 }
 pub const CTX_MENU: &str = "m";
 
+/// Main menu layout: two columns and its own page size, deliberately
+/// independent of the general `page_size` setting. The capacity fits the
+/// eleven seeded root categories (ten models + "Other models") on one page
+/// with a spare slot; the pager is rendered only when an admin adds more
+/// root categories than fit (see `pager`).
+pub const MAIN_MENU_COLUMNS: usize = 2;
+pub const MAIN_MENU_PAGE_SIZE: i64 = 12;
+
+/// Icon grids (emoji registry list and icon picker): five buttons per row.
+pub const EMOJI_GRID_COLUMNS: usize = 5;
+
+/// Button caption for a registry emoji: the admin label when set, otherwise
+/// the 1-based registry number, so entries that share the same fallback
+/// Unicode emoji stay distinguishable. The real icon travels separately via
+/// `icon_custom_emoji_id`.
+fn emoji_caption(item: &CustomEmoji, index: usize) -> String {
+    if item.label.is_empty() {
+        format!("#{}", index + 1)
+    } else {
+        truncate(&item.label, 20)
+    }
+}
+
 pub struct Kb<'a> {
     pub r: Renderer<'a>,
     pub icons: bool,
@@ -135,9 +158,15 @@ impl<'a> Kb<'a> {
         page: &Page,
     ) -> InlineKeyboardMarkup {
         let mut builder = InlineKeyboardBuilder::new();
-        for category in categories {
-            let id = category.id.to_string();
-            builder = builder.row([self.category_button(category, cb("cat", &[&id, "0", "0"]))]);
+        let buttons: Vec<InlineKeyboardButton> = categories
+            .iter()
+            .map(|category| {
+                let id = category.id.to_string();
+                self.category_button(category, cb("cat", &[&id, "0", "0"]))
+            })
+            .collect();
+        for row in buttons.chunks(MAIN_MENU_COLUMNS) {
+            builder = builder.row(row.to_vec());
         }
         let pager: Vec<InlineKeyboardButton> = self.pager(page, |p| cb("menu", &[&p.to_string()]));
         if !pager.is_empty() {
@@ -490,6 +519,18 @@ impl<'a> Kb<'a> {
             self.plain(self.r.t("admin.edit_parent"), cb("a_cparent", &[&id])),
             self.plain(self.r.t("admin.set_icon"), cb("a_cicon", &[&id])),
         ]);
+        let banner_label = if view.banner_file_id.is_some() {
+            self.r.t("admin.category_banner_replace")
+        } else {
+            self.r.t("admin.category_banner_upload")
+        };
+        builder = builder.row([self.plain(banner_label, cb("a_cbanner", &[&id]))]);
+        if view.banner_file_id.is_some() {
+            builder = builder.row([self.plain(
+                self.r.t("admin.category_banner_clear"),
+                cb("a_cbanner_clear", &[&id]),
+            )]);
+        }
         builder = builder.row([
             self.plain(self.r.t("admin.move_up"), cb("a_cup", &[&id])),
             self.plain(self.r.t("admin.move_down"), cb("a_cdown", &[&id])),
@@ -780,19 +821,23 @@ impl<'a> Kb<'a> {
         offset: usize,
     ) -> InlineKeyboardMarkup {
         let mut builder = InlineKeyboardBuilder::new();
-        for (idx, item) in emoji.iter().enumerate() {
-            let index = (offset + idx).to_string();
-            let label = if item.label.is_empty() {
-                item.fallback_emoji
-                    .clone()
-                    .unwrap_or_else(|| "❓".to_string())
-            } else {
-                truncate(&item.label, 30)
-            };
-            builder = builder.row([self.plain(
-                format!("{} {label}", item.fallback_emoji.as_deref().unwrap_or("◻️")),
-                cb("a_eitem", &[&index]),
-            )]);
+        // Real custom emoji icon plus a short caption (label or registry
+        // number): entries sharing a fallback Unicode emoji stay distinct.
+        let buttons: Vec<InlineKeyboardButton> = emoji
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let index = (offset + idx).to_string();
+                self.button(
+                    emoji_caption(item, offset + idx),
+                    cb("a_eitem", &[&index]),
+                    Some(item.custom_emoji_id.as_str()),
+                    None,
+                )
+            })
+            .collect();
+        for row in buttons.chunks(EMOJI_GRID_COLUMNS) {
+            builder = builder.row(row.to_vec());
         }
         let pager: Vec<InlineKeyboardButton> =
             self.pager(page, |p| cb("a_elist", &[&p.to_string()]));
@@ -819,7 +864,10 @@ impl<'a> Kb<'a> {
             .as_markup()
     }
 
-    /// Icon picker used by the IconPick dialog (paginated).
+    /// Icon picker used by the IconPick dialog (paginated, five icons per row).
+    /// Each button carries the real `icon_custom_emoji_id` plus a short
+    /// caption (label or registry number). Admins can also send a custom
+    /// emoji directly in the chat (handled in handlers/dialogs.rs).
     pub fn icon_picker(
         &self,
         emoji: &[CustomEmoji],
@@ -827,21 +875,21 @@ impl<'a> Kb<'a> {
         offset: usize,
     ) -> InlineKeyboardMarkup {
         let mut builder = InlineKeyboardBuilder::new();
-        for (idx, item) in emoji.iter().enumerate() {
-            let index = (offset + idx).to_string();
-            let label = if item.label.is_empty() {
-                item.fallback_emoji
-                    .clone()
-                    .unwrap_or_else(|| "❓".to_string())
-            } else {
-                truncate(&item.label, 30)
-            };
-            builder = builder.row([self.button(
-                label,
-                cb("a_ipick", &[&index]),
-                Some(item.custom_emoji_id.as_str()),
-                None,
-            )]);
+        let buttons: Vec<InlineKeyboardButton> = emoji
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let index = (offset + idx).to_string();
+                self.button(
+                    emoji_caption(item, offset + idx),
+                    cb("a_ipick", &[&index]),
+                    Some(item.custom_emoji_id.as_str()),
+                    None,
+                )
+            })
+            .collect();
+        for row in buttons.chunks(EMOJI_GRID_COLUMNS) {
+            builder = builder.row(row.to_vec());
         }
         let pager: Vec<InlineKeyboardButton> =
             self.pager(page, |p| cb("a_ipage", &[&p.to_string()]));
@@ -974,5 +1022,215 @@ impl<'a> Kb<'a> {
             .row([self.plain(self.r.t("admin.stats"), cb("a_stats", &[]))])
             .row([self.back_button(cb("a_menu", &[]))])
             .as_markup()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::settings::Sections;
+
+    fn locales() -> Locales {
+        Locales::load_embedded().expect("embedded locales load")
+    }
+
+    fn settings() -> SettingsView {
+        SettingsView {
+            bot_name: "RustDepot".into(),
+            bot_description: "Files".into(),
+            banner_file_id: None,
+            banner_kind: "photo".into(),
+            default_locale: "en".into(),
+            page_size: 8,
+            emoji_pack: None,
+            sections: Sections::default(),
+        }
+    }
+
+    fn category(id: i64, icon: Option<&str>) -> Category {
+        Category {
+            id,
+            parent_id: None,
+            name: format!("Cat{id}"),
+            description: String::new(),
+            icon_emoji_id: icon.map(str::to_string),
+            banner_file_id: None,
+            position: id,
+            is_hidden: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn emoji(id: &str, label: &str) -> CustomEmoji {
+        CustomEmoji {
+            custom_emoji_id: id.into(),
+            set_name: "IconsEmoji_JABA".into(),
+            fallback_emoji: Some("📁".into()),
+            label: label.into(),
+            position: 0,
+            created_at: 0,
+        }
+    }
+
+    fn txt(b: &InlineKeyboardButton) -> &str {
+        &b.text
+    }
+
+    fn all_callbacks(markup: &InlineKeyboardMarkup) -> Vec<String> {
+        markup
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| b.callback_data.as_deref().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn main_menu_two_columns_seed_categories_fit_one_page_without_pager() {
+        let locales = locales();
+        let kb = Kb::new(&locales, "en", true);
+        // The seed creates 11 root categories (10 models + "Other models").
+        let cats: Vec<Category> = (1..=11)
+            .map(|i| category(i, Some(&format!("icon{i}"))))
+            .collect();
+        let page = Page::new(0, MAIN_MENU_PAGE_SIZE, cats.len() as i64);
+        let markup = kb.main_menu(&settings(), &cats, &page);
+        let rows = &markup.inline_keyboard;
+        // 6 category rows (5x2 + 1x1) + sections row + language row; NO pager.
+        assert_eq!(rows.len(), 8, "rows: {rows:?}");
+        for row in rows[..5].iter() {
+            assert_eq!(row.len(), MAIN_MENU_COLUMNS);
+        }
+        assert_eq!(rows[5].len(), 1);
+        // Real custom emoji icons travel on the buttons; captions stay short.
+        assert_eq!(rows[0][0].icon_custom_emoji_id.as_deref(), Some("icon1"));
+        assert_eq!(txt(&rows[0][0]), "Cat1");
+        assert_eq!(rows[0][1].icon_custom_emoji_id.as_deref(), Some("icon2"));
+        // Sections row: Search | Latest; then the Language row below.
+        assert_eq!(rows[6].len(), 2);
+        assert_eq!(rows[6][0].callback_data.as_deref(), Some("rd.search"));
+        assert_eq!(rows[6][1].callback_data.as_deref(), Some("rd.latest.0"));
+        assert_eq!(rows[7][0].callback_data.as_deref(), Some("rd.lang"));
+        // Pager hidden while everything fits on one page.
+        assert!(
+            !all_callbacks(&markup)
+                .iter()
+                .any(|c| c.starts_with("rd.menu."))
+        );
+    }
+
+    #[test]
+    fn main_menu_pager_appears_only_when_categories_overflow() {
+        let locales = locales();
+        let kb = Kb::new(&locales, "en", true);
+        let cats: Vec<Category> = (1..=12).map(|i| category(i, None)).collect();
+        // 13 total root categories, 12 shown on page 0 -> a second page exists.
+        let page = Page::new(0, MAIN_MENU_PAGE_SIZE, 13);
+        let markup = kb.main_menu(&settings(), &cats, &page);
+        let rows = &markup.inline_keyboard;
+        assert_eq!(
+            rows.len(),
+            9,
+            "6 category rows + pager + sections + language"
+        );
+        assert!(
+            rows[6]
+                .iter()
+                .any(|b| b.callback_data.as_deref() == Some("rd.menu.1")),
+            "next-page button present: {:?}",
+            rows[6]
+        );
+        // Without an assigned icon the button falls back to plain text.
+        assert_eq!(rows[0][0].icon_custom_emoji_id, None);
+        assert!(txt(&rows[0][0]).starts_with('📁'));
+    }
+
+    #[test]
+    fn icon_picker_grid_five_per_row_with_real_ids_and_number_captions() {
+        let locales = locales();
+        let kb = Kb::new(&locales, "en", true);
+        let items: Vec<CustomEmoji> = (1..=7).map(|i| emoji(&format!("id{i}"), "")).collect();
+        let page = Page::new(0, 30, items.len() as i64);
+        let markup = kb.icon_picker(&items, &page, 0);
+        let rows = &markup.inline_keyboard;
+        // 5 + 2 icon buttons, then the clear/cancel row; no pager (one page).
+        assert_eq!(rows.len(), 3, "rows: {rows:?}");
+        assert_eq!(rows[0].len(), EMOJI_GRID_COLUMNS);
+        assert_eq!(rows[1].len(), 2);
+        for (i, button) in rows.iter().take(2).flatten().enumerate() {
+            assert_eq!(
+                button.icon_custom_emoji_id.as_deref(),
+                Some(format!("id{}", i + 1).as_str())
+            );
+            assert_eq!(txt(button), format!("#{}", i + 1));
+            assert_eq!(
+                button.callback_data.as_deref(),
+                Some(format!("rd.a_ipick.{i}").as_str())
+            );
+        }
+        assert_eq!(rows[2][0].callback_data.as_deref(), Some("rd.a_iclear"));
+        assert_eq!(rows[2][1].callback_data.as_deref(), Some("rd.a_icancel"));
+    }
+
+    #[test]
+    fn icon_picker_uses_label_caption_and_drops_icons_when_disabled() {
+        let locales = locales();
+        let items = vec![emoji("id1", "Fire"), emoji("id2", "")];
+        let page = Page::new(0, 30, 2);
+
+        let kb_on = Kb::new(&locales, "en", true);
+        let markup = kb_on.icon_picker(&items, &page, 0);
+        assert_eq!(txt(&markup.inline_keyboard[0][0]), "Fire");
+        assert_eq!(
+            markup.inline_keyboard[0][0].icon_custom_emoji_id.as_deref(),
+            Some("id1")
+        );
+        assert_eq!(txt(&markup.inline_keyboard[0][1]), "#2");
+
+        // Fallback: icons disabled process-wide -> plain buttons, no icon ids.
+        let kb_off = Kb::new(&locales, "en", false);
+        let markup = kb_off.icon_picker(&items, &page, 0);
+        assert!(
+            markup.inline_keyboard[0]
+                .iter()
+                .all(|b| b.icon_custom_emoji_id.is_none())
+        );
+        assert_eq!(txt(&markup.inline_keyboard[0][0]), "Fire");
+    }
+
+    #[test]
+    fn admin_emoji_list_shows_real_icons_with_registry_numbers() {
+        let locales = locales();
+        let kb = Kb::new(&locales, "en", true);
+        // Entries sharing the same fallback Unicode emoji must stay distinct.
+        let items = vec![emoji("id1", ""), emoji("id2", ""), emoji("id3", "Star")];
+        let page = Page::new(0, 30, 3);
+        let markup = kb.admin_emoji_list(&items, &page, 0);
+        let rows = &markup.inline_keyboard;
+        assert_eq!(rows.len(), 2, "one grid row + back row");
+        assert_eq!(rows[0].len(), 3);
+        assert_eq!(txt(&rows[0][0]), "#1");
+        assert_eq!(txt(&rows[0][1]), "#2");
+        assert_eq!(txt(&rows[0][2]), "Star");
+        for (i, b) in rows[0].iter().enumerate() {
+            assert_eq!(
+                b.icon_custom_emoji_id.as_deref(),
+                Some(format!("id{}", i + 1).as_str())
+            );
+            assert_eq!(
+                b.callback_data.as_deref(),
+                Some(format!("rd.a_eitem.{i}").as_str())
+            );
+        }
+        assert_eq!(rows[1][0].callback_data.as_deref(), Some("rd.a_emoji"));
+
+        // Offset keeps captions/callbacks aligned with absolute registry indexes.
+        let markup = kb.admin_emoji_list(&items[1..], &page, 1);
+        assert_eq!(txt(&markup.inline_keyboard[0][0]), "#2");
+        assert_eq!(
+            markup.inline_keyboard[0][0].callback_data.as_deref(),
+            Some("rd.a_eitem.1")
+        );
     }
 }

@@ -54,7 +54,8 @@ Open **Categories**. Each category shows: ID, parent, position, hidden flag, chi
 - **Edit parent** — choose a new parent or "Root (no parent)". Cycles are prevented: a category cannot be its own parent or be moved into its own subtree.
 - **Up / Down** — reorder among siblings (positions are normalized to 10, 20, 30, …).
 - **Hide / Show** — hidden categories disappear from user navigation; materials linked only to hidden categories become invisible (visibility is re-checked on every access).
-- **Icon** — assign a custom emoji from the registry (see [custom-emoji.md](custom-emoji.md)).
+- **Icon** — assign a custom emoji from the registry (see [custom-emoji.md](custom-emoji.md)). The picker shows a five-per-row grid; every button carries the real `icon_custom_emoji_id` plus a short caption (the admin label, or the registry number `#N` when unlabeled, so entries sharing a fallback Unicode emoji stay distinguishable). Instead of the grid you can also **send the custom emoji itself into the chat** — Telegram authenticates the id in the message entity, so it is assigned immediately (and registered in the registry if its pack was never imported).
+- **Set/Replace banner** — upload a photo that becomes this category's banner (stored as a Telegram `file_id`). **Clear banner** removes it. While browsing, the banner, caption and buttons swap inside one message via `editMessageMedia`; **Back** restores the previous screen the same way. Categories without their own banner use the instance-wide banner from Settings.
 - **Delete** — shows a confirmation with the impact: "Children: N, material links: M. Materials are NOT deleted; children move up one level." On confirm, child categories are re-parented to the deleted category's parent and the material links are removed. **Materials themselves are never deleted by category deletion.**
 
 Nesting depth is arbitrary.
@@ -69,7 +70,7 @@ Open **Statuses**. Five defaults are seeded on first run: Tested, Partially work
 
 ## Custom emoji (Icons)
 
-Open **Icons** to import sticker sets, browse the registry, label icons, and assign them to categories and statuses. The full procedure, including the `IconsEmoji_JABA` example, id verification, the Telegram Premium requirement, and troubleshooting, is in **[custom-emoji.md](custom-emoji.md)**. In short: Import sticker set → enter the set short name → the bot calls `getStickerSet` and stores the custom emoji ids → set labels → assign icons manually via the category/status **Icon** buttons. If Telegram rejects custom emoji, the bot automatically falls back to plain buttons process-wide until the next restart.
+Open **Icons** to import sticker sets, browse the registry, label icons, and assign them to categories and statuses. The full procedure, including the `IconsEmoji_JABA` example, id verification, the Telegram Premium requirement, and troubleshooting, is in **[custom-emoji.md](custom-emoji.md)**. In short: Import sticker set → enter the set short name → the bot calls `getStickerSet` and stores the custom emoji ids → set labels → assign icons via the category/status **Icon** buttons (grid or by sending the emoji directly in chat). Registry lists use a five-per-row grid with real icons and `#N` captions. If Telegram rejects custom emoji, the bot automatically falls back to plain buttons process-wide until the next restart.
 
 ## Administrator management (owner only)
 

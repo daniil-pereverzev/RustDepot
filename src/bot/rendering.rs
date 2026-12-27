@@ -130,8 +130,13 @@ impl<'a> Renderer<'a> {
         let m = &card.material;
         let mut text = format!("<b>{}</b>", escape_html(&m.title));
         if !m.description.trim().is_empty() {
-            text.push_str("\n\n");
+            // Rich message: the description (the "instruction" of a prompt
+            // card) is an expandable blockquote, so long texts collapse
+            // instead of flooding the card. Pure HTML parse_mode, so
+            // editMessageText navigation works unchanged (Bot API 7.3+).
+            text.push_str("\n\n<blockquote expandable>");
             text.push_str(&escape_html(&m.description));
+            text.push_str("</blockquote>");
         }
         if let Some(version) = m.version.as_deref().filter(|v| !v.trim().is_empty()) {
             text.push('\n');
@@ -558,6 +563,7 @@ pub fn user_display_name(user: &crate::domain::User) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Material;
 
     #[test]
     fn escape_html_escapes_markup() {
@@ -592,5 +598,65 @@ mod tests {
         assert_eq!(format_day(-1), "1969-12-31");
         assert_eq!(format_date(-1), "1969-12-31 23:59 UTC");
         assert_eq!(format_day(-86_400), "1969-12-31");
+    }
+
+    fn card_with_description(description: &str) -> MaterialCard {
+        MaterialCard {
+            material: Material {
+                id: 1,
+                title: "Prompt <b>pack</b>".into(),
+                description: description.into(),
+                version: None,
+                status_id: None,
+                is_published: true,
+                published_at: Some(0),
+                downloads: 0,
+                search_index: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+            status_name: None,
+            status_icon: None,
+            category_names: vec![],
+            tag_names: vec![],
+            files: vec![],
+        }
+    }
+
+    #[test]
+    fn material_card_description_is_expandable_blockquote_and_escaped() {
+        let locales = Locales::load_embedded().expect("locales load");
+        let r = Renderer::new(&locales, "en");
+        let text = r.material_card(&card_with_description(
+            "Line1 <script>alert(1)</script>\nLine2",
+        ));
+        assert!(
+            text.contains("<blockquote expandable>"),
+            "description collapses into an expandable quote: {text}"
+        );
+        assert!(text.contains("</blockquote>"));
+        assert!(
+            text.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "description HTML-escaped: {text}"
+        );
+        assert!(
+            !text.contains("<script>"),
+            "raw HTML from user content must not survive: {text}"
+        );
+        assert!(
+            text.contains("<b>Prompt &lt;b&gt;pack&lt;/b&gt;</b>"),
+            "title escaped: {text}"
+        );
+    }
+
+    #[test]
+    fn material_card_without_description_has_no_blockquote() {
+        let locales = Locales::load_embedded().expect("locales load");
+        let r = Renderer::new(&locales, "en");
+        let text = r.material_card(&card_with_description("   "));
+        assert!(
+            !text.contains("<blockquote"),
+            "empty description omitted: {text}"
+        );
     }
 }

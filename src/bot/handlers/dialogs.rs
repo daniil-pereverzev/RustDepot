@@ -9,9 +9,9 @@ use crate::bot::Ctx;
 use crate::bot::app_state::AppState;
 use crate::bot::navigation::{self, Target, View};
 use crate::bot::states::{
-    CategoryEditData, CategoryNewData, CategoryTextField, DialogState, EmojiLabelData, IdData,
-    MaterialEditData, MaterialNewData, MaterialStep, MaterialTextField, ReplaceFileData,
-    SearchData, SettingEditData,
+    CategoryBannerData, CategoryEditData, CategoryNewData, CategoryTextField, DialogState,
+    EmojiLabelData, IdData, MaterialEditData, MaterialNewData, MaterialStep, MaterialTextField,
+    ReplaceFileData, SearchData, SettingEditData,
 };
 use crate::domain::settings::keys as setting_keys;
 use crate::error::{AppError, Result};
@@ -24,6 +24,17 @@ use super::user;
 
 fn stale() -> AppError {
     AppError::Validation("stale dialog".to_string())
+}
+
+/// Extract the custom emoji id from a message's entities. Admins assign an
+/// icon by sending the custom emoji itself into the chat; Telegram guarantees
+/// the id is genuine, so it can be applied directly.
+fn sent_custom_emoji_id(message: &MessageText) -> Option<String> {
+    message
+        .entities
+        .as_deref()?
+        .iter()
+        .find_map(|e| e.custom_emoji_id().map(str::to_string))
 }
 
 /// Re-check the caller's role against the persisted dialog state on EVERY
@@ -207,6 +218,27 @@ pub async fn on_text(
 
     // Role re-check on every input: a persisted dialog must not outlive privileges.
     if !authorize_dialog(&app, &bot, &ctx, chat_id, state).await {
+        return Ok(());
+    }
+
+    // Icon picker: a message containing a custom emoji assigns that icon
+    // directly, without walking the registry grid.
+    if state == DialogState::IconPick
+        && let Some(emoji_id) = sent_custom_emoji_id(&message)
+    {
+        // Telegram authenticates entity ids, so a sent emoji is genuine even
+        // when its pack was never imported: register it, then assign.
+        if let Err(err) = services::emoji::register_sent(&app.pool, ctx.user.id, &emoji_id).await {
+            tracing::warn!(%err, "failed to register sent emoji");
+        }
+        if let Err(err) =
+            admin::apply_icon_id(&app, &bot, &ctx, chat_id, Target::New, Some(emoji_id)).await
+        {
+            tracing::warn!(%err, "emoji entity assignment failed");
+            let text = ctx.renderer().error_text(&err);
+            let _ =
+                navigation::show(&app, &bot, chat_id, Target::New, View::text(text, None)).await;
+        }
         return Ok(());
     }
 
@@ -680,6 +712,44 @@ pub async fn on_photo(
         .await
         .ok()
         .flatten();
+    // Category banner upload: store the photo's file_id on the category.
+    // Uploading again replaces the previous banner (same dialog flow).
+    if let Some(record) = &record
+        && DialogState::parse(&record.state) == Some(DialogState::CategoryBannerUpload)
+    {
+        if !authorize_dialog(&app, &bot, &ctx, chat_id, DialogState::CategoryBannerUpload).await {
+            return Ok(());
+        }
+        let result = async {
+            let data: CategoryBannerData = services::dialogs::parse_data(record)?;
+            services::categories::set_banner(
+                &app.pool,
+                ctx.user.id,
+                data.category_id,
+                Some(&file.file_id),
+            )
+            .await?;
+            services::dialogs::clear(&app.pool, ctx.user.id).await?;
+            admin::show_admin_category(
+                &app,
+                &bot,
+                &ctx,
+                chat_id,
+                Target::New,
+                data.category_id,
+                Some(ctx.renderer().t("dialog.banner_saved")),
+            )
+            .await
+        }
+        .await;
+        if let Err(err) = result {
+            tracing::warn!(%err, "category banner upload failed");
+            let text = ctx.renderer().error_text(&err);
+            let _ =
+                navigation::show(&app, &bot, chat_id, Target::New, View::text(text, None)).await;
+        }
+        return Ok(());
+    }
     if let Some(record) = &record
         && DialogState::parse(&record.state) == Some(DialogState::BannerUpload)
     {

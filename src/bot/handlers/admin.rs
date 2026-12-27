@@ -12,9 +12,9 @@ use crate::bot::callback::Callback;
 use crate::bot::keyboards::cb as pack_cb;
 use crate::bot::navigation::{self, Target, View};
 use crate::bot::states::{
-    CategoryEditData, CategoryNewData, CategoryTextField, DialogState, EmojiLabelData,
-    IconPickData, IconTarget, IdData, MaterialCatEditData, MaterialEditData, MaterialNewData,
-    MaterialStep, MaterialTextField, ReplaceFileData, SettingEditData,
+    CategoryBannerData, CategoryEditData, CategoryNewData, CategoryTextField, DialogState,
+    EmojiLabelData, IconPickData, IconTarget, IdData, MaterialCatEditData, MaterialEditData,
+    MaterialNewData, MaterialStep, MaterialTextField, ReplaceFileData, SettingEditData,
 };
 use crate::database::repositories::audit::AuditRepo;
 use crate::database::repositories::categories::CategoryRepo;
@@ -589,6 +589,49 @@ pub async fn handle_action(
         "a_cicon" => {
             let id = cb.arg_i64(0).ok_or_else(stale)?;
             start_icon_pick(app, bot, ctx, chat_id, target, IconTarget::Category(id)).await
+        }
+        "a_cbanner" => {
+            let id = cb.arg_i64(0).ok_or_else(stale)?;
+            let mut conn = app.pool.acquire().await?;
+            CategoryRepo::require(&mut conn, id).await?;
+            drop(conn);
+            let data = CategoryBannerData { category_id: id };
+            services::dialogs::set_data(
+                &app.pool,
+                actor,
+                &DialogState::CategoryBannerUpload.as_str(),
+                &data,
+            )
+            .await?;
+            let r = ctx.renderer();
+            let kb = ctx.kb();
+            let id_str = id.to_string();
+            navigation::show(
+                app,
+                bot,
+                chat_id,
+                target,
+                View::text(
+                    r.t("dialog.category_banner_prompt"),
+                    Some(kb.back_only(pack_cb("a_cat", &[&id_str]))),
+                ),
+            )
+            .await
+            .map_err(tg)
+        }
+        "a_cbanner_clear" => {
+            let id = cb.arg_i64(0).ok_or_else(stale)?;
+            services::categories::set_banner(&app.pool, actor, id, None).await?;
+            show_admin_category(
+                app,
+                bot,
+                ctx,
+                chat_id,
+                target,
+                id,
+                Some(ctx.renderer().t("admin.banner_cleared")),
+            )
+            .await
         }
         "a_cup" => {
             let id = cb.arg_i64(0).ok_or_else(stale)?;
@@ -1654,7 +1697,6 @@ async fn apply_icon_choice(
     if DialogState::parse(&record.state) != Some(DialogState::IconPick) {
         return Err(stale());
     }
-    let data: IconPickData = services::dialogs::parse_data(&record)?;
     let emoji_id: Option<String> = match index {
         Some(index) => Some(
             emoji_at(app, index)
@@ -1664,6 +1706,28 @@ async fn apply_icon_choice(
         ),
         None => None,
     };
+    apply_icon_id(app, bot, ctx, chat_id, target, emoji_id).await
+}
+
+/// Apply an icon choice given the custom emoji id directly. Used both by the
+/// picker buttons (id resolved from the registry index) and by assigning an
+/// icon when the admin sends a custom emoji straight into the chat (id taken
+/// from the message entities, guaranteed genuine by Telegram).
+pub async fn apply_icon_id(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+    emoji_id: Option<String>,
+) -> Result<()> {
+    let record = services::dialogs::get(&app.pool, ctx.user.id)
+        .await?
+        .ok_or_else(stale)?;
+    if DialogState::parse(&record.state) != Some(DialogState::IconPick) {
+        return Err(stale());
+    }
+    let data: IconPickData = services::dialogs::parse_data(&record)?;
     let actor = ctx.user.id;
     match data.target {
         IconTarget::Category(category_id) => {

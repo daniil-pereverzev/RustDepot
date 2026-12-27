@@ -100,7 +100,7 @@
   "dialog.banner_saved": "Банер оновлено.",
   "dialog.banner_cleared": "Банер видалено.",
   "dialog.file_added": "Файл прикріплено.",
-  "dialog.icon_pick_prompt": "Виберіть іконку:",
+  "dialog.icon_pick_prompt": "Виберіть іконку або надішліть власний емодзі прямо в чат:",
   "dialog.icon_clear": "🚫 Без іконки",
   "dialog.icon_assigned": "Іконку оновлено.",
   "admin.title": "<b>Панель адміністратора</b>",
@@ -203,5 +203,10 @@
   "admin.no_categories": "До цього матеріалу не прив'язано категорій.",
   "admin.replace_file": "✎ Замінити",
   "dialog.file_replace_prompt": "Надішліть новий файл, щоб замінити прикріплений:",
-  "dialog.file_replaced": "Файл замінено."
+  "dialog.file_replaced": "Файл замінено.",
+  "admin.category_banner_upload": "🖼 Встановити банер",
+  "admin.category_banner_replace": "🖼 Замінити банер",
+  "admin.category_banner_clear": "🗑 Прибрати банер",
+  "admin.banner_cleared": "Банер категорії прибрано — тепер використовується загальний банер.",
+  "dialog.category_banner_prompt": "Надішліть фото, щоб використати його як банер цієї категорії. Воно замінить поточний банер; без нього використовується загальний банер. /cancel — скасувати."
 }

@@ -100,7 +100,7 @@
   "dialog.banner_saved": "Баннер обновлён.",
   "dialog.banner_cleared": "Баннер удалён.",
   "dialog.file_added": "Файл прикреплён.",
-  "dialog.icon_pick_prompt": "Выберите значок:",
+  "dialog.icon_pick_prompt": "Выберите значок или отправьте свой эмодзи прямо в чат:",
   "dialog.icon_clear": "🚫 Без значка",
   "dialog.icon_assigned": "Значок обновлён.",
   "admin.title": "<b>Панель администратора</b>",
@@ -203,5 +203,10 @@
   "admin.no_categories": "К этому материалу не привязано категорий.",
   "admin.replace_file": "✎ Заменить",
   "dialog.file_replace_prompt": "Отправьте новый файл, чтобы заменить прикреплённый:",
-  "dialog.file_replaced": "Файл заменён."
+  "dialog.file_replaced": "Файл заменён.",
+  "admin.category_banner_upload": "🖼 Установить баннер",
+  "admin.category_banner_replace": "🖼 Заменить баннер",
+  "admin.category_banner_clear": "🗑 Убрать баннер",
+  "admin.banner_cleared": "Баннер категории убран — теперь используется общий баннер.",
+  "dialog.category_banner_prompt": "Отправьте фото, чтобы использовать его как баннер этой категории. Оно заменит текущий баннер; без него используется общий баннер. /cancel — отмена."
 }
