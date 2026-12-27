@@ -1,0 +1,561 @@
+//! THE message rendering system (single system, AGENTS.md §5.3).
+//! Every user-visible text is built here from localization keys.
+//! All dynamic user content is HTML-escaped in this module.
+
+use crate::domain::{Category, MaterialCard};
+use crate::localization::Locales;
+use crate::services::catalog::Page;
+use crate::services::materials::MaterialFull;
+use crate::services::settings::SettingsView;
+
+/// Escape text for telegram HTML parse mode.
+pub fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Format a unix timestamp as `YYYY-MM-DD HH:MM UTC`.
+pub fn format_date(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// Format a unix timestamp as `YYYY-MM-DD`.
+pub fn format_day(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// Truncate a string to `max` chars (for button labels).
+pub fn truncate(input: &str, max: usize) -> String {
+    if input.chars().count() <= max {
+        input.to_string()
+    } else {
+        let mut s: String = input.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+pub struct Renderer<'a> {
+    pub locales: &'a Locales,
+    pub locale: &'a str,
+}
+
+impl<'a> Renderer<'a> {
+    pub fn new(locales: &'a Locales, locale: &'a str) -> Self {
+        Self { locales, locale }
+    }
+
+    pub fn t(&self, key: &str) -> String {
+        self.locales.text(self.locale, key)
+    }
+
+    pub fn tf(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.locales.t(self.locale, key, args)
+    }
+
+    // ----- user views -----
+
+    pub fn main_menu(&self, settings: &SettingsView) -> String {
+        let name = escape_html(&settings.bot_name);
+        let mut text = self.tf("menu.welcome", &[("name", &name)]);
+        if !settings.bot_description.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&escape_html(&settings.bot_description));
+        }
+        text
+    }
+
+    pub fn category_view(
+        &self,
+        category: &Category,
+        breadcrumbs: &[Category],
+        subs_total: i64,
+        mats_total: i64,
+    ) -> String {
+        let mut text = String::new();
+        if !breadcrumbs.is_empty() {
+            let trail: Vec<String> = breadcrumbs
+                .iter()
+                .map(|c| escape_html(&truncate(&c.name, 30)))
+                .collect();
+            text.push_str(&trail.join(" › "));
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!("<b>{}</b>", escape_html(&category.name)));
+        if !category.description.trim().is_empty() {
+            text.push('\n');
+            text.push_str(&escape_html(&category.description));
+        }
+        if subs_total == 0 && mats_total == 0 {
+            text.push_str("\n\n");
+            text.push_str(&self.t("cat.empty"));
+        }
+        text
+    }
+
+    /// User-facing material card. Empty optional fields are omitted.
+    pub fn material_card(&self, card: &MaterialCard) -> String {
+        let m = &card.material;
+        let mut text = format!("<b>{}</b>", escape_html(&m.title));
+        if !m.description.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&escape_html(&m.description));
+        }
+        if let Some(version) = m.version.as_deref().filter(|v| !v.trim().is_empty()) {
+            text.push('\n');
+            text.push_str(&self.tf("mat.version", &[("version", &escape_html(version))]));
+        }
+        if let Some(status) = card.status_name.as_deref() {
+            text.push('\n');
+            text.push_str(&self.tf("mat.status", &[("status", &escape_html(status))]));
+        }
+        if !card.category_names.is_empty() {
+            let cats = card
+                .category_names
+                .iter()
+                .map(|c| escape_html(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push('\n');
+            text.push_str(&self.tf("mat.categories", &[("categories", &cats)]));
+        }
+        if !card.tag_names.is_empty() {
+            let tags = card
+                .tag_names
+                .iter()
+                .map(|t| escape_html(t))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push('\n');
+            text.push_str(&self.tf("mat.tags", &[("tags", &tags)]));
+        }
+        if let Some(published) = m.published_at {
+            text.push('\n');
+            text.push_str(&self.tf("mat.published", &[("date", &format_day(published))]));
+        }
+        if m.updated_at != m.created_at {
+            text.push('\n');
+            text.push_str(&self.tf("mat.updated", &[("date", &format_day(m.updated_at))]));
+        }
+        text.push('\n');
+        text.push_str(&self.tf("mat.downloads", &[("count", &m.downloads.to_string())]));
+        text
+    }
+
+    pub fn material_unavailable(&self) -> String {
+        self.t("mat.unavailable")
+    }
+
+    pub fn search_results(&self, query: &str, total: i64) -> String {
+        if total == 0 {
+            self.tf("search.empty", &[("query", &escape_html(query))])
+        } else {
+            self.tf("search.title", &[("query", &escape_html(query))])
+        }
+    }
+
+    pub fn latest_view(&self, total: i64) -> String {
+        if total == 0 {
+            self.t("latest.empty")
+        } else {
+            self.t("latest.title")
+        }
+    }
+
+    pub fn language_view(&self) -> String {
+        self.t("menu.choose_language")
+    }
+
+    pub fn page_label(&self, page: &Page) -> String {
+        self.tf(
+            "common.page",
+            &[
+                ("current", &page.display_number().to_string()),
+                ("total", &page.total_pages().max(1).to_string()),
+            ],
+        )
+    }
+
+    // ----- admin views -----
+
+    pub fn admin_menu(&self) -> String {
+        self.t("admin.title")
+    }
+
+    pub fn material_admin_card(&self, full: &MaterialFull, status_name: Option<&str>) -> String {
+        let m = &full.material;
+        let mark = if m.is_published {
+            self.t("admin.published_mark")
+        } else {
+            self.t("admin.draft_mark")
+        };
+        let mut text = format!(
+            "{} <b>{}</b>\n<code>ID {}</code>",
+            mark,
+            escape_html(&m.title),
+            m.id
+        );
+        if !m.description.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&escape_html(&truncate(&m.description, 300)));
+        }
+        if let Some(version) = m.version.as_deref().filter(|v| !v.trim().is_empty()) {
+            text.push('\n');
+            text.push_str(&self.tf("mat.version", &[("version", &escape_html(version))]));
+        }
+        if let Some(status) = status_name {
+            text.push('\n');
+            text.push_str(&self.tf("mat.status", &[("status", &escape_html(status))]));
+        }
+        if !full.tag_names.is_empty() {
+            let tags = full
+                .tag_names
+                .iter()
+                .map(|t| escape_html(t))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push('\n');
+            text.push_str(&self.tf("admin.tags_list", &[("tags", &tags)]));
+        }
+        text.push('\n');
+        text.push_str(&self.tf(
+            "admin.files_list",
+            &[("count", &full.files.len().to_string())],
+        ));
+        for file in &full.files {
+            let name = file.file_name.as_deref().unwrap_or(&file.file_unique_id);
+            text.push_str("\n• ");
+            text.push_str(&escape_html(&truncate(name, 40)));
+        }
+        text.push('\n');
+        text.push_str(&self.tf("mat.downloads", &[("count", &m.downloads.to_string())]));
+        text
+    }
+
+    pub fn category_admin_card(
+        &self,
+        view: &crate::domain::CategoryAdminView,
+        parent_name: &str,
+    ) -> String {
+        // "Hidden: Yes/No" — unambiguous; enabled/disabled read as if they
+        // described the category itself rather than the hidden flag.
+        let hidden = if view.is_hidden {
+            self.t("common.yes")
+        } else {
+            self.t("common.no")
+        };
+        let mut text = format!("<b>{}</b>", escape_html(&view.name));
+        if !view.description.trim().is_empty() {
+            text.push('\n');
+            text.push_str(&escape_html(&view.description));
+        }
+        text.push_str("\n\n");
+        text.push_str(&self.tf(
+            "admin.category_info",
+            &[
+                ("id", &view.id.to_string()),
+                ("parent", &escape_html(parent_name)),
+                ("position", &view.position.to_string()),
+                ("hidden", &hidden),
+                ("children", &view.children_count.to_string()),
+                ("materials", &view.materials_count.to_string()),
+            ],
+        ));
+        text
+    }
+
+    pub fn confirm_delete_material(&self, title: &str) -> String {
+        self.tf("admin.confirm_delete", &[("title", &escape_html(title))])
+    }
+
+    pub fn confirm_delete_category(&self, name: &str, children: i64, links: i64) -> String {
+        self.tf(
+            "admin.confirm_delete_category",
+            &[
+                ("name", &escape_html(name)),
+                ("children", &children.to_string()),
+                ("links", &links.to_string()),
+            ],
+        )
+    }
+
+    pub fn confirm_delete_status(&self, name: &str, count: i64) -> String {
+        self.tf(
+            "admin.confirm_delete_status",
+            &[("name", &escape_html(name)), ("count", &count.to_string())],
+        )
+    }
+
+    pub fn confirm_file_delete(&self, name: &str) -> String {
+        self.tf("admin.confirm_file_delete", &[("name", &escape_html(name))])
+    }
+
+    pub fn confirm_remove_admin(&self, user_id: i64) -> String {
+        self.tf(
+            "admin.confirm_remove_admin",
+            &[("id", &user_id.to_string())],
+        )
+    }
+
+    pub fn stats_view(
+        &self,
+        stats: &crate::database::repositories::stats::Stats,
+        top: &[(String, i64)],
+    ) -> String {
+        let mut text = self.t("admin.stats_title");
+        text.push_str("\n\n");
+        text.push_str(&self.tf(
+            "admin.stats_text",
+            &[
+                ("users", &stats.users.to_string()),
+                ("published", &stats.materials_published.to_string()),
+                ("hidden", &stats.materials_hidden.to_string()),
+                ("categories", &stats.categories.to_string()),
+                ("files_sent", &stats.files_sent.to_string()),
+            ],
+        ));
+        text.push_str("\n\n");
+        text.push_str(&self.t("admin.stats_top"));
+        if top.is_empty() {
+            text.push('\n');
+            text.push_str(&self.t("admin.stats_no_top"));
+        } else {
+            for (title, downloads) in top {
+                text.push_str("\n• ");
+                text.push_str(&escape_html(&truncate(title, 40)));
+                text.push_str(&format!(" — {downloads}"));
+            }
+        }
+        text
+    }
+
+    pub fn audit_view(&self, entries: &[crate::domain::AuditEntry], page: &Page) -> String {
+        if entries.is_empty() {
+            return self.t("admin.audit_empty");
+        }
+        let mut text = self.tf(
+            "admin.audit_title",
+            &[
+                ("current", &page.display_number().to_string()),
+                ("total", &page.total_pages().max(1).to_string()),
+            ],
+        );
+        for entry in entries {
+            text.push('\n');
+            text.push_str(&self.tf(
+                "admin.audit_line",
+                &[
+                    ("time", &format_date(entry.created_at)),
+                    ("user", &entry.user_id.to_string()),
+                    ("action", &escape_html(&entry.action)),
+                    ("target", &escape_html(&truncate(&entry.target, 20))),
+                    ("result", &escape_html(&entry.result)),
+                ],
+            ));
+        }
+        text
+    }
+
+    pub fn settings_view(&self, settings: &SettingsView) -> String {
+        let mut text = self.t("admin.settings_title");
+        text.push_str("\n\n");
+        text.push_str(&self.tf(
+            "admin.set_name",
+            &[("value", &escape_html(&settings.bot_name))],
+        ));
+        text.push('\n');
+        text.push_str(&self.tf(
+            "admin.set_description",
+            &[(
+                "value",
+                &escape_html(&truncate(&settings.bot_description, 60)),
+            )],
+        ));
+        text.push('\n');
+        text.push_str(&self.tf(
+            "admin.set_page_size",
+            &[("value", &settings.page_size.to_string())],
+        ));
+        text.push('\n');
+        text.push_str(&self.tf("admin.set_locale", &[("value", &settings.default_locale)]));
+        let banner = if settings.banner_file_id.is_some() {
+            self.t("admin.banner_set")
+        } else {
+            self.t("admin.banner_not_set")
+        };
+        text.push('\n');
+        text.push_str(&self.tf("admin.set_banner", &[("value", &banner)]));
+        text
+    }
+
+    pub fn emoji_item_view(&self, emoji: &crate::domain::CustomEmoji) -> String {
+        let label = if emoji.label.is_empty() {
+            emoji.fallback_emoji.clone().unwrap_or_default()
+        } else {
+            emoji.label.clone()
+        };
+        self.tf(
+            "admin.emoji_item",
+            &[
+                ("label", &escape_html(&label)),
+                ("id", &escape_html(&emoji.custom_emoji_id)),
+                ("set", &escape_html(&emoji.set_name)),
+                (
+                    "fallback",
+                    &escape_html(emoji.fallback_emoji.as_deref().unwrap_or("—")),
+                ),
+            ],
+        )
+    }
+
+    /// Map an application error to a localized user-facing message.
+    pub fn error_text(&self, err: &crate::error::AppError) -> String {
+        use crate::error::AppError;
+        match err {
+            AppError::Validation(_) => self.t("err.validation"),
+            AppError::Conflict(_) => self.t("err.conflict"),
+            AppError::NotFound(_) => self.t("err.not_found"),
+            AppError::Forbidden(_) => self.t("err.forbidden"),
+            _ => self.t("err.generic"),
+        }
+    }
+
+    // ----- admin list views -----
+
+    pub fn admin_materials_view(&self, page: &Page) -> String {
+        if page.total == 0 {
+            self.t("admin.materials_empty")
+        } else {
+            self.tf(
+                "admin.materials_title",
+                &[
+                    ("current", &page.display_number().to_string()),
+                    ("total", &page.total_pages().max(1).to_string()),
+                ],
+            )
+        }
+    }
+
+    pub fn admin_categories_view(&self) -> String {
+        self.t("admin.categories_title")
+    }
+
+    pub fn admin_statuses_view(&self) -> String {
+        self.t("admin.statuses_title")
+    }
+
+    pub fn admin_status_card_view(&self, status: &crate::domain::Status, usage: i64) -> String {
+        let mut text = format!("<b>{}</b>", escape_html(&status.name));
+        text.push_str("\n\n");
+        text.push_str(&self.tf(
+            "admin.status_info",
+            &[
+                ("id", &status.id.to_string()),
+                ("position", &status.position.to_string()),
+                ("count", &usage.to_string()),
+            ],
+        ));
+        text
+    }
+
+    pub fn admin_admins_view(
+        &self,
+        owner: Option<&crate::domain::User>,
+        admins: &[crate::domain::User],
+    ) -> String {
+        let mut text = self.t("admin.admins_title");
+        text.push_str("\n\n");
+        if let Some(owner) = owner {
+            text.push_str(&self.tf(
+                "admin.owner_line",
+                &[
+                    ("name", &escape_html(&user_display_name(owner))),
+                    ("id", &owner.id.to_string()),
+                ],
+            ));
+            text.push('\n');
+        }
+        if admins.is_empty() {
+            text.push_str(&self.t("admin.no_admins"));
+        } else {
+            for admin in admins {
+                text.push_str(&self.tf(
+                    "admin.admin_line",
+                    &[
+                        ("name", &escape_html(&user_display_name(admin))),
+                        ("id", &admin.id.to_string()),
+                    ],
+                ));
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    pub fn admin_emoji_home_view(&self, count: i64) -> String {
+        let mut text = self.t("admin.emoji_title");
+        if count == 0 {
+            text.push_str("\n\n");
+            text.push_str(&self.t("admin.emoji_empty"));
+        }
+        text
+    }
+
+    pub fn admin_emoji_list_view(&self, page: &Page) -> String {
+        self.tf(
+            "admin.emoji_list_title",
+            &[
+                ("current", &page.display_number().to_string()),
+                ("total", &page.total_pages().max(1).to_string()),
+            ],
+        )
+    }
+}
+
+/// Display name of a user for admin lists (no localization needed).
+pub fn user_display_name(user: &crate::domain::User) -> String {
+    if let Some(first) = user.first_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        first.to_string()
+    } else if let Some(username) = user.username.as_deref().filter(|s| !s.trim().is_empty()) {
+        format!("@{username}")
+    } else {
+        user.id.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_html_escapes_markup() {
+        assert_eq!(escape_html("a<b>&c</b>"), "a&lt;b&gt;&amp;c&lt;/b&gt;");
+        assert_eq!(escape_html("plain"), "plain");
+    }
+
+    #[test]
+    fn truncate_handles_long_strings() {
+        assert_eq!(truncate("short", 10), "short");
+        let long = "x".repeat(50);
+        assert_eq!(truncate(&long, 10).chars().count(), 10);
+        assert!(truncate(&long, 10).ends_with('…'));
+    }
+
+    #[test]
+    fn format_date_valid() {
+        assert_eq!(format_day(0), "1970-01-01");
+        assert!(format_date(1_700_000_000).contains("UTC"));
+    }
+}

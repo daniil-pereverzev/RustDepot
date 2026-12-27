@@ -1,0 +1,112 @@
+{
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "name": "RustDepot",
+    "author": "136249885+daniil-pereverzev@users.noreply.github.com",
+    "description": "Self-hosted Telegram file catalog bot (Rust) using long polling; no inbound ports required. Target panel: Pterodactyl 1.x. Installs ready glibc Linux binaries from GitHub Releases and updates them only at server start (AUTO_UPDATE/APP_VERSION).",
+    "features": null,
+    "docker_images": {
+        "Debian 12 (Bookworm) — recommended": "ghcr.io/pterodactyl/yolks:debian",
+        "Debian (parkervcp Yolks)": "ghcr.io/parkervcp/yolks:debian",
+        "Ubuntu 24.04 (parkervcp Yolks)": "ghcr.io/parkervcp/yolks:ubuntu"
+    },
+    "file_denylist": [],
+    "startup": "#!/bin/bash\n# RustDepot start-time updater and launcher. No background update processes.\n# Update failures fall back to the existing binary; the final exec delivers SIGTERM to the bot.\nset -uo pipefail\n\ncd /home/container || {\n    printf 'ERROR: cannot enter the RustDepot application directory.\\n' >&2\n    exit 1\n}\n\nGITHUB_REPOSITORY=\"${GITHUB_REPOSITORY:-daniil-pereverzev/RustDepot}\"\nAUTO_UPDATE=\"${AUTO_UPDATE:-1}\"\nAPP_VERSION=\"${APP_VERSION:-latest}\"\nDATA_DIR=\"${DATA_DIR:-./data}\"\nSTATE_FILE=\".rustdepot-version\"\nTEMP_DIR=\"\"\n\nlog() {\n    printf '[rustdepot] %s\\n' \"$*\"\n}\n\nwarn() {\n    # Warnings intentionally go to stdout so they are visible in panel consoles.\n    printf '[rustdepot] WARNING: %s\\n' \"$*\"\n}\n\ncleanup() {\n    if [ -n \"${TEMP_DIR}\" ] && [ -d \"${TEMP_DIR}\" ]; then\n        rm -rf -- \"${TEMP_DIR}\"\n    fi\n    TEMP_DIR=\"\"\n}\ntrap cleanup EXIT\n\nupdate_release() {\n    local desired=\"$APP_VERSION\"\n    local response tag_regex installed machine target archive base_url\n    local command_name app_dir_abs data_dir_abs\n\n    for command_name in curl tar gzip sha256sum realpath mktemp mv chmod rm uname; do\n        if ! command -v \"$command_name\" >/dev/null 2>&1; then\n            warn \"required command '$command_name' is unavailable; skipping update.\"\n            return 1\n        fi\n    done\n\n    if [[ ! \"$GITHUB_REPOSITORY\" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then\n        warn \"invalid GITHUB_REPOSITORY; skipping update.\"\n        return 1\n    fi\n\n    app_dir_abs=\"$(pwd -P)\"\n    if [[ \"$DATA_DIR\" = /* ]]; then\n        data_dir_abs=\"$(realpath -m -- \"$DATA_DIR\")\"\n    else\n        data_dir_abs=\"$(realpath -m -- \"${app_dir_abs}/${DATA_DIR}\")\"\n    fi\n    if [ \"$data_dir_abs\" = \"/\" ]; then\n        warn \"DATA_DIR is the filesystem root; skipping update to protect data.\"\n        return 1\n    fi\n    case \"$app_dir_abs\" in\n        \"${data_dir_abs}\"|\"${data_dir_abs}\"/*)\n            warn \"the application directory is inside DATA_DIR; skipping update to protect data.\"\n            return 1\n            ;;\n    esac\n\n    if [ \"$desired\" = \"latest\" ]; then\n        if ! response=\"$(curl --fail --silent --show-error --location --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github+json' \"https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest\")\"; then\n            warn \"GitHub latest-release query failed; skipping update.\"\n            return 1\n        fi\n        tag_regex='\"tag_name\"[[:space:]]*:[[:space:]]*\"([^\"]+)\"'\n        if [[ \"$response\" =~ $tag_regex ]]; then\n            desired=\"${BASH_REMATCH[1]}\"\n        else\n            warn \"GitHub response did not contain tag_name; skipping update.\"\n            return 1\n        fi\n    fi\n    if [[ ! \"$desired\" =~ ^v[0-9A-Za-z._-]+$ ]]; then\n        warn \"invalid APP_VERSION or release tag; skipping update.\"\n        return 1\n    fi\n\n    installed=\"\"\n    if [ -f \"$STATE_FILE\" ]; then\n        IFS= read -r installed < \"$STATE_FILE\" || true\n    fi\n    if [ -x ./rustdepot ] && [ \"$installed\" = \"$desired\" ]; then\n        log \"version ${desired} is already installed.\"\n        return 0\n    fi\n\n    machine=\"$(uname -m)\" || {\n        warn \"could not detect architecture; skipping update.\"\n        return 1\n    }\n    case \"$machine\" in\n        x86_64)\n            target=\"x86_64-unknown-linux-gnu\"\n            ;;\n        aarch64|arm64)\n            target=\"aarch64-unknown-linux-gnu\"\n            ;;\n        *)\n            warn \"unsupported architecture '$machine'; skipping update.\"\n            return 1\n            ;;\n    esac\n\n    archive=\"rustdepot-${target}.tar.gz\"\n    base_url=\"https://github.com/${GITHUB_REPOSITORY}/releases/download/${desired}/\"\n    if ! TEMP_DIR=\"$(mktemp -d ./.rustdepot-update.XXXXXX)\"; then\n        TEMP_DIR=\"\"\n        warn \"could not create a same-filesystem temporary directory; skipping update.\"\n        return 1\n    fi\n\n    log \"downloading RustDepot ${desired} for ${target}.\"\n    if ! curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 \\\n        --output \"${TEMP_DIR}/${archive}\" \"${base_url}${archive}\"; then\n        warn \"release download failed; keeping the previous binary.\"\n        return 1\n    fi\n    if ! curl --fail --silent --show-error --location --connect-timeout 10 --max-time 60 \\\n        --output \"${TEMP_DIR}/${archive}.sha256\" \"${base_url}${archive}.sha256\"; then\n        warn \"checksum download failed; keeping the previous binary.\"\n        return 1\n    fi\n    if ! (cd -- \"$TEMP_DIR\" && sha256sum -c \"${archive}.sha256\"); then\n        warn \"checksum verification failed; keeping the previous binary.\"\n        return 1\n    fi\n    if ! tar -xzf \"${TEMP_DIR}/${archive}\" -C \"$TEMP_DIR\" rustdepot; then\n        warn \"archive extraction failed; keeping the previous binary.\"\n        return 1\n    fi\n    if [ ! -f \"${TEMP_DIR}/rustdepot\" ]; then\n        warn \"archive did not contain the rustdepot binary; keeping the previous binary.\"\n        return 1\n    fi\n    if ! chmod +x \"${TEMP_DIR}/rustdepot\"; then\n        warn \"could not mark the new binary executable; keeping the previous binary.\"\n        return 1\n    fi\n\n    # TEMP_DIR is under the application directory, so this rename is atomic\n    # on the same filesystem and leaves the old binary untouched on failure.\n    if ! mv -f \"${TEMP_DIR}/rustdepot\" ./rustdepot; then\n        warn \"atomic binary replacement failed; keeping the previous binary.\"\n        return 1\n    fi\n    if ! printf '%s\\n' \"$desired\" > \"${TEMP_DIR}/.rustdepot-version\"; then\n        warn \"binary was replaced but the version state could not be written.\"\n        return 1\n    fi\n    if ! mv -f \"${TEMP_DIR}/.rustdepot-version\" \"./${STATE_FILE}\"; then\n        warn \"binary was replaced but the version state could not be updated.\"\n        return 1\n    fi\n\n    log \"updated to ${desired}.\"\n    return 0\n}\n\nupdate() {\n    local status\n    update_release\n    status=$?\n    cleanup\n    return \"$status\"\n}\n\nif [ \"$AUTO_UPDATE\" = \"1\" ]; then\n    if ! update; then\n        warn \"update did not complete; starting the existing binary if available.\"\n    fi\nelif [ \"$AUTO_UPDATE\" != \"0\" ]; then\n    warn \"AUTO_UPDATE must be 0 or 1; skipping update.\"\nfi\n\nif [ ! -f ./rustdepot ]; then\n    printf 'ERROR: ./rustdepot is missing. Run install.sh or reinstall the server before starting.\\n' >&2\n    exit 1\nfi\nif [ ! -x ./rustdepot ]; then\n    printf 'ERROR: ./rustdepot is not executable. Run install.sh or chmod +x ./rustdepot.\\n' >&2\n    exit 1\nfi\n\nprintf 'RUSTDEPOT_READY\\n'\n\nexec ./rustdepot\n",
+    "config": {
+        "files": "{}",
+        "startup": "{\n    \"done\": \"RUSTDEPOT_READY\",\n    \"strip_ansi\": true\n}",
+        "logs": "{}",
+        "stop": "^SIGTERM"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# RustDepot panel installer: download, verify, and atomically install a release.\n# Only rustdepot and .rustdepot-version are replaced; DATA_DIR is never used as a workspace.\nset -euo pipefail\n\nINSTALL_DIR=\"/home/container\"\nGITHUB_REPOSITORY=\"${GITHUB_REPOSITORY:-daniil-pereverzev/RustDepot}\"\nAPP_VERSION=\"${APP_VERSION:-latest}\"\nDATA_DIR=\"${DATA_DIR:-./data}\"\nPANEL_SPOOL=\"/mnt/server\"\n\n# Install only missing utilities. Panel installation containers run as root;\n# standalone users need root only when packages actually have to be installed.\nneed_packages=0\nfor command_name in curl tar gzip sha256sum realpath mktemp mv chmod cp uname; do\n    if ! command -v \"$command_name\" >/dev/null 2>&1; then\n        need_packages=1\n    fi\ndone\nif [ ! -r /etc/ssl/certs/ca-certificates.crt ]; then\n    need_packages=1\nfi\nif [ \"$need_packages\" -eq 1 ]; then\n    if [ \"$(id -u)\" -ne 0 ]; then\n        printf 'ERROR: missing utilities require root to run apt-get.\\n' >&2\n        exit 1\n    fi\n    if ! command -v apt-get >/dev/null 2>&1; then\n        printf 'ERROR: utilities are missing and apt-get is unavailable.\\n' >&2\n        exit 1\n    fi\n    export DEBIAN_FRONTEND=noninteractive\n    apt-get update\n    apt-get install -y --no-install-recommends curl ca-certificates tar gzip coreutils\nfi\n\nif [[ ! \"$GITHUB_REPOSITORY\" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then\n    printf 'ERROR: invalid GITHUB_REPOSITORY: %s\\n' \"$GITHUB_REPOSITORY\" >&2\n    exit 1\nfi\nif [ \"$APP_VERSION\" != \"latest\" ] && [[ ! \"$APP_VERSION\" =~ ^v[0-9A-Za-z._-]+$ ]]; then\n    printf 'ERROR: APP_VERSION must be \"latest\" or a tag such as v0.1.0.\\n' >&2\n    exit 1\nfi\n\nmkdir -p -- \"$INSTALL_DIR\"\nINSTALL_DIR=\"$(cd -- \"$INSTALL_DIR\" && pwd -P)\"\nif [[ \"$DATA_DIR\" = /* ]]; then\n    DATA_DIR_ABS=\"$(realpath -m -- \"$DATA_DIR\")\"\nelse\n    DATA_DIR_ABS=\"$(realpath -m -- \"${INSTALL_DIR}/${DATA_DIR}\")\"\nfi\nif [ \"$DATA_DIR_ABS\" = \"/\" ] || [ \"$INSTALL_DIR\" = \"$DATA_DIR_ABS\" ]; then\n    printf 'ERROR: INSTALL_DIR must not be DATA_DIR or a directory inside it.\\n' >&2\n    exit 1\nfi\ncase \"$INSTALL_DIR\" in\n    \"${DATA_DIR_ABS}\"/*)\n        printf 'ERROR: INSTALL_DIR must not be DATA_DIR or a directory inside it.\\n' >&2\n        exit 1\n        ;;\nesac\n\ncase \"$(uname -m)\" in\n    x86_64)\n        TARGET=\"x86_64-unknown-linux-gnu\"\n        ;;\n    aarch64|arm64)\n        TARGET=\"aarch64-unknown-linux-gnu\"\n        ;;\n    *)\n        printf 'ERROR: unsupported architecture: %s\\n' \"$(uname -m)\" >&2\n        exit 1\n        ;;\nesac\n\nRELEASES_URL=\"https://github.com/${GITHUB_REPOSITORY}/releases\"\nif [ \"$APP_VERSION\" = \"latest\" ]; then\n    DOWNLOAD_BASE_URL=\"${RELEASES_URL}/latest/download/\"\n    if ! API_RESPONSE=\"$(curl --fail --silent --show-error --location --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github+json' \"https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest\")\"; then\n        printf 'ERROR: could not resolve the latest stable release.\\n' >&2\n        exit 1\n    fi\n    TAG_REGEX='\"tag_name\"[[:space:]]*:[[:space:]]*\"([^\"]+)\"'\n    if [[ \"$API_RESPONSE\" =~ $TAG_REGEX ]]; then\n        INSTALLED_VERSION=\"${BASH_REMATCH[1]}\"\n    else\n        printf 'ERROR: GitHub response did not contain a release tag_name.\\n' >&2\n        exit 1\n    fi\nelse\n    DOWNLOAD_BASE_URL=\"${RELEASES_URL}/download/${APP_VERSION}/\"\n    INSTALLED_VERSION=\"$APP_VERSION\"\nfi\nif [[ ! \"$INSTALLED_VERSION\" =~ ^v[0-9A-Za-z._-]+$ ]]; then\n    printf 'ERROR: GitHub returned an invalid release tag.\\n' >&2\n    exit 1\nfi\n\nARCHIVE=\"rustdepot-${TARGET}.tar.gz\"\nTMP_DIR=\"$(mktemp -d \"${INSTALL_DIR}/.rustdepot-install.XXXXXX\")\"\nPANEL_TMP_DIR=\"\"\ncleanup() {\n    rm -rf -- \"$TMP_DIR\"\n    if [ -n \"$PANEL_TMP_DIR\" ]; then\n        rm -rf -- \"$PANEL_TMP_DIR\"\n    fi\n}\ntrap cleanup EXIT\n\nprintf 'Downloading RustDepot %s for %s...\\n' \"$INSTALLED_VERSION\" \"$TARGET\"\ncurl --fail --silent --show-error --location --retry 3 --connect-timeout 10 --max-time 180 \\\n    --output \"${TMP_DIR}/${ARCHIVE}\" \"${DOWNLOAD_BASE_URL}${ARCHIVE}\"\ncurl --fail --silent --show-error --location --retry 3 --connect-timeout 10 --max-time 60 \\\n    --output \"${TMP_DIR}/${ARCHIVE}.sha256\" \"${DOWNLOAD_BASE_URL}${ARCHIVE}.sha256\"\n\nif ! (cd -- \"$TMP_DIR\" && sha256sum -c \"${ARCHIVE}.sha256\"); then\n    printf 'ERROR: checksum verification failed for %s; installation aborted.\\n' \"$ARCHIVE\" >&2\n    exit 1\nfi\n\ntar -xzf \"${TMP_DIR}/${ARCHIVE}\" -C \"$TMP_DIR\" rustdepot\nchmod +x \"${TMP_DIR}/rustdepot\"\nmv -f \"${TMP_DIR}/rustdepot\" \"${INSTALL_DIR}/rustdepot\"\nprintf '%s\\n' \"$INSTALLED_VERSION\" > \"${TMP_DIR}/.rustdepot-version\"\nmv -f \"${TMP_DIR}/.rustdepot-version\" \"${INSTALL_DIR}/.rustdepot-version\"\n\n# Pterodactyl install containers persist /mnt/server, while the runtime uses\n# /home/container. When requested, copy only these two files to that spool.\n# Refuse any spool location that is DATA_DIR or inside DATA_DIR.\nif [ -n \"$PANEL_SPOOL\" ] && [ -d \"$PANEL_SPOOL\" ]; then\n    PANEL_SPOOL_ABS=\"$(realpath -m -- \"$PANEL_SPOOL\")\"\n    if [ \"$PANEL_SPOOL_ABS\" != \"$INSTALL_DIR\" ]; then\n        if [ \"$PANEL_SPOOL_ABS\" = \"$DATA_DIR_ABS\" ]; then\n            printf 'ERROR: PANEL_SPOOL must not be DATA_DIR or a directory inside it.\\n' >&2\n            exit 1\n        fi\n        case \"$PANEL_SPOOL_ABS\" in\n            \"${DATA_DIR_ABS}\"/*)\n                printf 'ERROR: PANEL_SPOOL must not be DATA_DIR or a directory inside it.\\n' >&2\n                exit 1\n                ;;\n        esac\n        PANEL_TMP_DIR=\"$(mktemp -d \"${PANEL_SPOOL_ABS}/.rustdepot-panel.XXXXXX\")\"\n        cp -f -- \"${INSTALL_DIR}/rustdepot\" \"${PANEL_TMP_DIR}/rustdepot\"\n        cp -f -- \"${INSTALL_DIR}/.rustdepot-version\" \"${PANEL_TMP_DIR}/.rustdepot-version\"\n        chmod +x \"${PANEL_TMP_DIR}/rustdepot\"\n        mv -f -- \"${PANEL_TMP_DIR}/rustdepot\" \"${PANEL_SPOOL_ABS}/rustdepot\"\n        mv -f -- \"${PANEL_TMP_DIR}/.rustdepot-version\" \"${PANEL_SPOOL_ABS}/.rustdepot-version\"\n        rm -rf -- \"$PANEL_TMP_DIR\"\n        PANEL_TMP_DIR=\"\"\n        printf 'Copied only the binary and version state to panel spool %s.\\n' \"$PANEL_SPOOL_ABS\"\n    fi\nfi\n\nprintf 'Installed RustDepot %s at %s/rustdepot.\\n' \"$INSTALLED_VERSION\" \"$INSTALL_DIR\"\nprintf 'DATA_DIR=%s was not modified.\\n' \"$DATA_DIR_ABS\"\n",
+            "container": "debian:bookworm-slim",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Bot Token",
+            "description": "Telegram bot token from @BotFather. Required by the bot; protect panel access because environment variables are not truly secret from their server user.",
+            "env_variable": "BOT_TOKEN",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:100",
+            "field_type": "text"
+        },
+        {
+            "name": "Owner ID",
+            "description": "Numeric Telegram user ID of the bot owner.",
+            "env_variable": "OWNER_ID",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|numeric",
+            "field_type": "text"
+        },
+        {
+            "name": "GitHub Repository",
+            "description": "GitHub owner/repository used for all release API and download URLs. Change this when using a fork.",
+            "env_variable": "GITHUB_REPOSITORY",
+            "default_value": "daniil-pereverzev/RustDepot",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:200",
+            "field_type": "text"
+        },
+        {
+            "name": "Automatic Updates",
+            "description": "Set to 1 to ensure APP_VERSION is installed at every server start, or 0 to disable all start-time network update checks.",
+            "env_variable": "AUTO_UPDATE",
+            "default_value": "1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:0,1",
+            "field_type": "text"
+        },
+        {
+            "name": "Application Version",
+            "description": "Use latest to track the latest stable release, or an exact tag such as v0.1.0 to pin that version. Used during installation and at start when AUTO_UPDATE=1.",
+            "env_variable": "APP_VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:100",
+            "field_type": "text"
+        },
+        {
+            "name": "Data Directory",
+            "description": "Persistent directory for rustdepot.db and bot data. Relative paths resolve from /home/container. Install and update logic never uses this directory as a workspace.",
+            "env_variable": "DATA_DIR",
+            "default_value": "./data",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:255",
+            "field_type": "text"
+        },
+        {
+            "name": "Log Filter",
+            "description": "Rust log filter passed to the bot, for example info or debug.",
+            "env_variable": "RUST_LOG",
+            "default_value": "info",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:100",
+            "field_type": "text"
+        },
+        {
+            "name": "Default Locale",
+            "description": "Default bot locale. Supported values: en, uk, ru.",
+            "env_variable": "DEFAULT_LOCALE",
+            "default_value": "en",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:en,uk,ru",
+            "field_type": "text"
+        }
+    ]
+}

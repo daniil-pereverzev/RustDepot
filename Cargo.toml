@@ -1,6 +1,50 @@
 [package]
-name = "RustDepot"
+name = "rustdepot"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Self-hosted Telegram file catalog and distribution bot"
+license = "MIT"
+publish = false
 
 [dependencies]
+telers = { version = "=1.0.0-beta.13", default-features = false, features = [
+    "rustls-tls",
+    "serde",
+    "signal",
+    "default-signal",
+] }
+tokio = { version = "1", features = [
+    "macros",
+    "rt-multi-thread",
+    "signal",
+    "fs",
+    "time",
+    "sync",
+] }
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "migrate",
+    "macros",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = [
+    "clock",
+    "std",
+] }
+dotenvy = "0.15"
+futures = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

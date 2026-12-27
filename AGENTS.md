@@ -1,0 +1,205 @@
+# RustDepot — AGENTS.md
+
+Architectural contract for all agents (human and AI) working on RustDepot.
+Read this before writing any code. The rules here exist to keep one coherent
+system; do not create parallel implementations of anything listed as "single system".
+
+## 1. Project
+
+RustDepot is a self-hosted Telegram bot (long polling) that catalogs and
+distributes files. It is a universal file catalog: the initial use case is
+distributing neural-network materials, but the catalog structure, categories,
+statuses and texts are fully configurable at runtime through the admin panel.
+No external website, Mini App, web admin, PostgreSQL, Redis or other external
+service is allowed.
+
+- Package and binary name: `rustdepot` (lowercase).
+- Public name: RustDepot.
+- Source code and technical documentation: English.
+- User-facing interface: localized (English, Ukrainian, Russian).
+
+## 2. Tech stack (pinned, do not change without an ADR)
+
+| Component | Choice | Notes |
+|---|---|---|
+| Language | Rust, edition 2024, rust-version 1.88 | stable toolchain |
+| Async runtime | Tokio (multi-thread) | |
+| Telegram framework | `telers` `=1.0.0-beta.13` (pinned), features `rustls-tls`, `serde`, `signal` | chosen per project preference; verified to support `icon_custom_emoji_id`, button `style` (colored buttons), `getStickerSet`, long polling, typed callback data. Beta status is a known risk: version is pinned exactly and `Cargo.lock` is committed. |
+| Database | SQLite via `sqlx` 0.8 (`sqlite` feature = bundled SQLite), WAL, foreign keys ON | runtime-checked queries (`sqlx::query*` + `FromRow`), NOT compile-time macros that need `DATABASE_URL` |
+| Serialization | serde / serde_json | |
+| Logging | tracing + tracing-subscriber (env-filter) | never log the bot token |
+| Error handling | thiserror, single `AppError` | |
+| Time | chrono (UTC), stored as INTEGER unix seconds | |
+| TLS | rustls via telers/reqwest (aws-lc-rs provider) | release binaries are glibc-linked, not static/musl |
+| CI | GitHub Actions: fmt, clippy, check, test, cargo-deny, Linux+Windows builds | |
+
+## 3. Architecture: modular monolith, layered
+
+Dependency rule (strict, one direction only):
+
+```
+bot::handlers → services → database::repositories → database (pool, migrations)
+bot::handlers → bot::keyboards / bot::rendering / bot::navigation / localization
+domain        ← used by every layer, depends on nothing
+config, error, localization ← used by every layer
+```
+
+- `domain` holds data models only (no SQL, no Telegram types, no I/O).
+- `database::repositories` holds SQL only (no business rules, no Telegram types).
+- `services` holds business rules and transactions (no Telegram types, no HTML).
+- `bot::*` holds Telegram-facing code: update handling, keyboards, rendering,
+  navigation. Handlers must be thin: parse input, call one service, render.
+- Business logic must NEVER live in handlers or keyboards; SQL must NEVER live
+  outside `database::repositories`.
+
+## 4. Module map and file ownership
+
+```
+src/
+  main.rs                 entry point: config, logging, db init, dispatcher
+  config.rs               env configuration (BOT_TOKEN, OWNER_ID, DATA_DIR, ...)
+  error.rs                AppError + Result alias (single error system)
+  domain/                 models: user, category, material, media file, status,
+                          tag, custom emoji, dialog, audit entry, settings keys
+  database/
+    mod.rs                pool creation (WAL, busy_timeout, foreign_keys),
+                          migrate!, idempotent seed
+    repositories/         one file per aggregate; SQL only
+  services/               business rules + transactions; one file per area
+  localization/           locale loading, lookup with fallback, placeholders
+  bot/
+    mod.rs                router assembly
+    app_state.rs          shared state (pool, config, locales, rate limiter)
+    callback.rs           THE callback codec (single system, see §5)
+    keyboards.rs          THE keyboard builders (single system)
+    rendering.rs          THE message text builders + HTML escaping (single system)
+    navigation.rs         THE edit-or-send / answer-callback / error mapping
+                          helpers (single system)
+    states.rs             admin/user dialog state machine (pure logic)
+    handlers/
+      user.rs             /start, catalog browsing, material card, file delivery,
+                          search, latest, language selection
+      admin.rs            /admin and all admin callback actions
+      dialogs.rs          free-text / document input routed by dialog state
+locales/                  en.json, uk.json, ru.json (flat key → text)
+migrations/               SQLx migrations (0001_init.sql, ...)
+tests/                    integration tests (temp DBs, mock Telegram API)
+deploy/pterodactyl/       egg.json + deployment docs
+.github/workflows/        ci.yml, release.yml
+```
+
+Do not let individual files grow without bound: if a module exceeds ~700 lines,
+split it by responsibility, not arbitrarily. Functions should do one thing.
+
+## 5. Single systems (never duplicate these)
+
+1. **Callback data**: one codec in `bot/callback.rs`. Format
+   `rd.<action>.<arg1>.<arg2>...`, max 64 bytes enforced at pack time, strict
+   parsing (unknown actions and malformed args are rejected, never trusted).
+   All inline buttons in the bot use it; there is exactly one callback entry
+   handler that dispatches on the parsed action.
+2. **Keyboards**: all inline keyboards are built in `bot/keyboards.rs` from
+   domain data + localization. No handler constructs `InlineKeyboardButton`
+   directly. Custom emoji ids and colored button styles are applied only here,
+   with a plain-button fallback path.
+3. **Rendering**: all user-visible message texts are built in
+   `bot/rendering.rs` from localization keys. No user-facing string literal in
+   handlers. All dynamic user content is HTML-escaped in one place.
+4. **Navigation**: `bot/navigation.rs` owns "edit message if possible, else send
+   new", callback-query answering, stale-callback handling and Telegram error
+   mapping. Handlers call these helpers; they never call `bot.send` with
+   hand-built edit logic of their own.
+5. **Authorization**: default deny, re-checked from the database role on
+   EVERY protected interaction, at two choke points (not only when opening
+   /admin): (a) the single callback entry point `bot/handlers/mod.rs::on_callback`
+   re-checks the role for every `a_*` action (owner-only subset included);
+   (b) free-input dialog messages re-check the role against the persisted
+   dialog state in `bot/handlers/dialogs.rs::authorize_dialog` on every
+   text/photo/document input — a persisted dialog never outlives revoked
+   privileges (denied input clears the dialog and is audit-logged).
+   `services::admins::require_content_manager` / `require_owner` guard the
+   admin-management service functions themselves.
+6. **Errors**: `error::AppError` everywhere; `thiserror` only here.
+7. **Localization**: `localization::Locales` only; lookup with fallback
+   user locale → instance default → en → key name.
+8. **Dialog state**: `bot/states.rs` + `services::dialogs` (DB-persisted in the
+   `dialogs` table so admin dialogs survive restarts). One state machine.
+9. **Database access**: repositories only; multi-write operations run in a
+   single SQLx transaction in the service layer.
+
+## 6. Data rules
+
+- SQLite in WAL mode, `foreign_keys = ON`, `busy_timeout` set (5 s), pool sized
+  modestly (SQLite allows one writer; reads scale).
+- All migrations in `migrations/`, applied with `sqlx::migrate!` at startup.
+  Migrations must be idempotent-safe and never edited after release; add new ones.
+- Seed data (default categories, default statuses, default settings, owner from
+  `OWNER_ID`) is inserted idempotently (`INSERT ... ON CONFLICT DO NOTHING` or
+  equivalent) at every startup.
+- Multi-table writes (e.g. create material + links + files + tags) are
+  transactional. Unique constraints back idempotency (e.g.
+  `UNIQUE(material_id, file_unique_id)`).
+- Timestamps: INTEGER unix seconds UTC.
+- Custom emoji ids are stored as TEXT.
+- Files are stored as Telegram `file_id` / `file_unique_id` only; the bot never
+  downloads file content to disk. `file_id` is bound to the bot that received
+  it — copying the SQLite file to another bot does NOT transfer files (documented
+  limitation).
+- "Download" counter semantics: incremented after the bot successfully SENDS a
+  file to the user (a sent file, not a confirmed client-side download). This is
+  documented in README and in the code near the increment.
+
+## 7. Security rules
+
+- Never commit tokens, secrets, real databases or private materials. `.gitignore`
+  covers `.env`, `data/`, `*.db*`.
+- Authorization is checked at every protected action, server-side, from the
+  database role — never trust callback payload claims about identity or role.
+- The owner (from `OWNER_ID`) cannot be demoted or removed through the panel;
+  admins cannot grant themselves or others owner rights.
+- Callback payloads are untrusted input: strict parse, bounds-checked ids,
+  ownership check for dialog-scoped actions (a dialog belongs to its admin).
+- All SQL is parameterized. No string-built SQL with user input.
+- All dynamic text in Telegram HTML messages is escaped (`&`, `<`, `>`).
+- Callback data ≤ 64 bytes enforced at construction.
+- Rate limiting: per-user fixed-window limiter in `bot/app_state.rs` applied to
+  callbacks and dialog input.
+- Errors are logged with context but never with tokens or file contents.
+- Audit log records admin actions (who, action, target, time, result) without
+  secrets or sensitive content.
+- Hidden/unpublished materials are re-checked for visibility at every access,
+  including stale buttons.
+
+## 8. Localization rules
+
+- Locale files: `locales/{en,uk,ru}.json`, flat objects `"key": "text"`,
+  placeholders as `{name}`.
+- `en.json` is the reference; every key used in code must exist in `en.json`
+  (a test enforces this) and ideally in uk/ru (fallback covers gaps).
+- Keys are grouped by prefix: `menu.*`, `cat.*`, `mat.*`, `search.*`, `admin.*`,
+  `dialog.*`, `err.*`, `common.*`.
+- No user-facing string literals in handlers/keyboards; admin-entered content
+  (category names, material titles) is user content, not localization.
+
+## 9. Testing rules
+
+- Unit tests next to pure logic (codec, escaping, state machine, cycle
+  detection, pagination, localization fallback).
+- Integration tests in `tests/` use temporary database files (tempfile), never
+  a working/production database, never real user data.
+- Telegram API is replaced in tests by a local mock HTTP server (wiremock)
+  pointed to via telers' `Reqwest::with_api_server`, and/or by feeding updates
+  offline. Tests must assert real behavior (DB state, sent request payloads).
+- Report honestly separates unit / integration / live-API tests. Never fabricate
+  test results. Live Telegram checks require a real token and are marked as
+  manual.
+
+## 10. Git and delivery rules
+
+- `Cargo.lock` is committed. Do not edit the lockfile by hand.
+- Conventional commits. Do NOT `git push` or publish releases without the
+  owner's explicit permission.
+- `cargo fmt` and `cargo clippy --all-targets -- -D warnings` must pass before
+  considering work done; `cargo test` must be green.
+- Keep `README.md` and docs in sync with real behavior; document limitations
+  instead of hiding them.
