@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Rust-1.88%2B-fc8d16?style=flat-square&amp;logo=rust" alt="Rust 1.88+">
+  <img src="https://img.shields.io/badge/Rust-1.94%2B-fc8d16?style=flat-square&amp;logo=rust" alt="Rust 1.94+">
   <img src="https://img.shields.io/badge/Telegram-Bot_API-338abd?style=flat-square&amp;logo=telegram" alt="Telegram Bot API">
   <img src="https://img.shields.io/badge/SQLite-WAL-52669b?style=flat-square&amp;logo=sqlite" alt="SQLite WAL">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-c66a37?style=flat-square" alt="MIT license"></a>
@@ -39,7 +39,7 @@ Telegram delivers the files. SQLite keeps the catalog, settings and file referen
 
 Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot`. Have your own numeric Telegram user ID handy for `OWNER_ID`.
 
-With **Rust 1.88+** installed, clone the repository.
+With **Rust 1.94+** installed, clone the repository.
 
 ```sh
 git clone https://github.com/daniil-pereverzev/RustDepot.git
