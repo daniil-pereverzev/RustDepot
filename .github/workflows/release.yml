@@ -59,7 +59,14 @@ jobs:
           set -euo pipefail
           mkdir -p dist staging
           cp "target/${TARGET}/release/rustdepot" staging/rustdepot
-          tar -czf "dist/rustdepot-${TARGET}.tar.gz" -C staging rustdepot
+          # MIT requires the copyright and permission notice in distributed
+          # binary archives. Keep LICENSE at the archive root beside rustdepot.
+          cp LICENSE staging/LICENSE
+          archive="dist/rustdepot-${TARGET}.tar.gz"
+          tar -czf "$archive" -C staging rustdepot LICENSE
+          contents=$(tar -tzf "$archive")
+          grep -qx 'rustdepot' <<<"$contents"
+          grep -qx 'LICENSE' <<<"$contents"
           cd dist
           sha256sum "rustdepot-${TARGET}.tar.gz" > "rustdepot-${TARGET}.tar.gz.sha256"
       - name: Upload package artifacts
