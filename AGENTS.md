@@ -22,14 +22,14 @@ service is allowed.
 
 | Component | Choice | Notes |
 |---|---|---|
-| Language | Rust, edition 2024, rust-version 1.88 | stable toolchain |
+| Language | Rust, edition 2024, rust-version 1.94 | stable toolchain |
 | Async runtime | Tokio (multi-thread) | |
 | Telegram framework | `telers` `=1.0.0-beta.13` (pinned), features `rustls-tls`, `serde`, `signal` | chosen per project preference; verified to support `icon_custom_emoji_id`, button `style` (colored buttons), `getStickerSet`, long polling, typed callback data. Beta status is a known risk: version is pinned exactly and `Cargo.lock` is committed. |
-| Database | SQLite via `sqlx` 0.8 (`sqlite` feature = bundled SQLite), WAL, foreign keys ON | runtime-checked queries (`sqlx::query*` + `FromRow`), NOT compile-time macros that need `DATABASE_URL` |
+| Database | SQLite via `sqlx` 0.9 (`sqlite` feature = bundled SQLite), WAL, foreign keys ON | runtime-checked queries (`sqlx::query*` + `FromRow`), NOT compile-time macros that need `DATABASE_URL`; dynamic SQL strings are wrapped in `AssertSqlSafe` only after a documented constant-fragment audit |
 | Serialization | serde / serde_json | |
 | Logging | tracing + tracing-subscriber (env-filter) | never log the bot token |
 | Error handling | thiserror, single `AppError` | |
-| Time | chrono (UTC), stored as INTEGER unix seconds | |
+| Time | `std::time` + a small civil-from-days formatter (UTC), stored as INTEGER unix seconds; no date/time dependency | |
 | TLS | rustls via telers/reqwest (aws-lc-rs provider) | release binaries are glibc-linked, not static/musl |
 | CI | GitHub Actions: fmt, clippy, check, test, cargo-deny, Linux+Windows builds | |
 

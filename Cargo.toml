@@ -2,7 +2,7 @@
 name = "rustdepot"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.94"
 description = "Self-hosted Telegram file catalog and distribution bot"
 license = "MIT"
 publish = false
@@ -22,7 +22,7 @@ tokio = { version = "1", features = [
     "time",
     "sync",
 ] }
-sqlx = { version = "0.8", default-features = false, features = [
+sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "sqlite",
     "migrate",
@@ -33,10 +33,6 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2"
-chrono = { version = "0.4", default-features = false, features = [
-    "clock",
-    "std",
-] }
 dotenvy = "0.15"
 futures = "0.3"
 

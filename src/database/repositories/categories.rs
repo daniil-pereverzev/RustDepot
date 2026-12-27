@@ -6,6 +6,17 @@ use sqlx::SqliteConnection;
 use crate::domain::{Category, CategoryAdminView, now_unix};
 use crate::error::{AppError, Result};
 
+/// Wrap a dynamically assembled query string after a manual injection audit.
+///
+/// Audit (kept current with every change to dynamic SQL in this module):
+/// every dynamic query here is assembled exclusively from constant fragments
+/// (string literals and module-level `const`s); all user-controlled values
+/// reach the database only through `.bind()` parameters. No user input is
+/// ever interpolated into the SQL text, so `AssertSqlSafe` is justified.
+fn audited(sql: String) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(sql)
+}
+
 pub struct CategoryRepo;
 
 impl CategoryRepo {
@@ -114,7 +125,7 @@ impl CategoryRepo {
     ) -> Result<()> {
         // `field` is only ever a hardcoded column name from the setters above.
         let sql = format!("UPDATE categories SET {field} = ?2, updated_at = ?3 WHERE id = ?1");
-        sqlx::query(&sql)
+        sqlx::query(audited(sql))
             .bind(id)
             .bind(value)
             .bind(now_unix())
@@ -141,7 +152,7 @@ impl CategoryRepo {
              WHERE parent_id IS ?1 {hidden_clause} \
              ORDER BY position, id LIMIT ?2 OFFSET ?3"
         );
-        Ok(sqlx::query_as::<_, Category>(&sql)
+        Ok(sqlx::query_as::<_, Category>(audited(sql))
             .bind(parent_id)
             .bind(limit)
             .bind(offset)
@@ -160,7 +171,7 @@ impl CategoryRepo {
             "AND is_hidden = 0"
         };
         let sql = format!("SELECT COUNT(*) FROM categories WHERE parent_id IS ?1 {hidden_clause}");
-        Ok(sqlx::query_scalar::<_, i64>(&sql)
+        Ok(sqlx::query_scalar::<_, i64>(audited(sql))
             .bind(parent_id)
             .fetch_one(&mut *conn)
             .await?)

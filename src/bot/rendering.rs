@@ -22,18 +22,38 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
+/// Civil date (year, month, day) for a count of days since 1970-01-01.
+/// Howard Hinnant's `civil_from_days` algorithm; proleptic Gregorian calendar,
+/// valid for negative day counts too.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 /// Format a unix timestamp as `YYYY-MM-DD HH:MM UTC`.
 pub fn format_date(timestamp: i64) -> String {
-    chrono::DateTime::from_timestamp(timestamp, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| "—".to_string())
+    let days = timestamp.div_euclid(86_400);
+    let secs = timestamp.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
 }
 
 /// Format a unix timestamp as `YYYY-MM-DD`.
 pub fn format_day(timestamp: i64) -> String {
-    chrono::DateTime::from_timestamp(timestamp, 0)
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "—".to_string())
+    let (y, m, d) = civil_from_days(timestamp.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Truncate a string to `max` chars (for button labels).
@@ -556,6 +576,21 @@ mod tests {
     #[test]
     fn format_date_valid() {
         assert_eq!(format_day(0), "1970-01-01");
-        assert!(format_date(1_700_000_000).contains("UTC"));
+        assert_eq!(format_date(0), "1970-01-01 00:00 UTC");
+        assert_eq!(format_day(86_400), "1970-01-02");
+        // 2023-11-14 22:13:20 UTC
+        assert_eq!(format_day(1_700_000_000), "2023-11-14");
+        assert_eq!(format_date(1_700_000_000), "2023-11-14 22:13 UTC");
+        // Leap day 2024-02-29 00:00:00 UTC
+        assert_eq!(format_day(1_709_164_800), "2024-02-29");
+        // Leap day 2000-02-29 (divisible-by-400 century year)
+        assert_eq!(format_day(951_782_400), "2000-02-29");
+        // 1900 was NOT a leap year (divisible by 100, not by 400)
+        assert_eq!(format_day(-2_203_977_600), "1900-02-28");
+        assert_eq!(format_day(-2_203_891_200), "1900-03-01");
+        // Negative timestamps (pre-epoch)
+        assert_eq!(format_day(-1), "1969-12-31");
+        assert_eq!(format_date(-1), "1969-12-31 23:59 UTC");
+        assert_eq!(format_day(-86_400), "1969-12-31");
     }
 }

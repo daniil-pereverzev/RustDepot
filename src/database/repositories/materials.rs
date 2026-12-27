@@ -24,6 +24,17 @@ pub struct NewMaterial<'a> {
     pub status_id: Option<i64>,
 }
 
+/// Wrap a dynamically assembled query string after a manual injection audit.
+///
+/// Audit (kept current with every change to dynamic SQL in this module):
+/// every dynamic query here is assembled exclusively from constant fragments
+/// (string literals and module-level `const`s); all user-controlled values
+/// reach the database only through `.bind()` parameters. No user input is
+/// ever interpolated into the SQL text, so `AssertSqlSafe` is justified.
+fn audited(sql: String) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(sql)
+}
+
 #[derive(Debug, Clone)]
 pub struct NewMediaFile<'a> {
     pub file_id: &'a str,
@@ -459,7 +470,7 @@ impl MaterialRepo {
             "SELECT m.* FROM materials m WHERE m.is_published = 1 AND {VISIBLE_LINK} \
              ORDER BY m.published_at DESC, m.id DESC LIMIT ?1 OFFSET ?2"
         );
-        Ok(sqlx::query_as::<_, Material>(&sql)
+        Ok(sqlx::query_as::<_, Material>(audited(sql))
             .bind(limit)
             .bind(offset)
             .fetch_all(&mut *conn)
@@ -469,7 +480,7 @@ impl MaterialRepo {
     pub async fn count_latest(conn: &mut SqliteConnection) -> Result<i64> {
         let sql =
             format!("SELECT COUNT(*) FROM materials m WHERE m.is_published = 1 AND {VISIBLE_LINK}");
-        Ok(sqlx::query_scalar::<_, i64>(&sql)
+        Ok(sqlx::query_scalar::<_, i64>(audited(sql))
             .fetch_one(&mut *conn)
             .await?)
     }
@@ -488,7 +499,7 @@ impl MaterialRepo {
                AND m.search_index LIKE '%' || ?1 || '%' ESCAPE '\\' \
              ORDER BY m.published_at DESC, m.id DESC LIMIT ?2 OFFSET ?3"
         );
-        Ok(sqlx::query_as::<_, Material>(&sql)
+        Ok(sqlx::query_as::<_, Material>(audited(sql))
             .bind(normalized_query)
             .bind(limit)
             .bind(offset)
@@ -502,7 +513,7 @@ impl MaterialRepo {
              WHERE m.is_published = 1 AND {VISIBLE_LINK} \
                AND m.search_index LIKE '%' || ?1 || '%' ESCAPE '\\'"
         );
-        Ok(sqlx::query_scalar::<_, i64>(&sql)
+        Ok(sqlx::query_scalar::<_, i64>(audited(sql))
             .bind(normalized_query)
             .fetch_one(&mut *conn)
             .await?)
@@ -514,7 +525,7 @@ impl MaterialRepo {
             "SELECT EXISTS (SELECT 1 FROM materials m \
              WHERE m.id = ?1 AND m.is_published = 1 AND {VISIBLE_LINK})"
         );
-        Ok(sqlx::query_scalar::<_, i64>(&sql)
+        Ok(sqlx::query_scalar::<_, i64>(audited(sql))
             .bind(material_id)
             .fetch_one(&mut *conn)
             .await?
@@ -545,7 +556,7 @@ impl MaterialRepo {
         }
         sql.push_str("ORDER BY m.updated_at DESC, m.id DESC LIMIT ?3 OFFSET ?4");
 
-        let mut q = sqlx::query_as::<_, Material>(&sql);
+        let mut q = sqlx::query_as::<_, Material>(audited(sql));
         if let Some(cid) = category_id {
             q = q.bind(cid);
         } else {
@@ -575,7 +586,7 @@ impl MaterialRepo {
         if query.is_some() {
             sql.push_str("AND m.search_index LIKE '%' || ?2 || '%' ESCAPE '\\' ");
         }
-        let mut q = sqlx::query_scalar::<_, i64>(&sql);
+        let mut q = sqlx::query_scalar::<_, i64>(audited(sql));
         if let Some(cid) = category_id {
             q = q.bind(cid);
         } else {

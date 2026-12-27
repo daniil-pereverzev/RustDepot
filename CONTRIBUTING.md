@@ -4,7 +4,7 @@ Thank you for considering a contribution. RustDepot is maintained by its owner; 
 
 ## Development setup
 
-- **Rust 1.88+**, stable toolchain (the crate uses edition 2024 with `rust-version = "1.88"`).
+- **Rust 1.94+**, stable toolchain (the crate uses edition 2024 with `rust-version = "1.94"`; sqlx 0.9 requires it).
 - Git. `Cargo.lock` is committed — do not edit it by hand; use `--locked` for reproducible builds.
 - No external services are needed to develop: the database is bundled SQLite, and tests replace the Telegram API with a local mock server.
 
