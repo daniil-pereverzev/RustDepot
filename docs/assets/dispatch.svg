@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 28" shape-rendering="crispEdges">
+<defs>
+<path id="star" fill="#ffae32" d="M0 -3h1v2h2v1h-2v2h-1v-2h-2v-1h2z"/>
+<pattern id="belt" width="8" height="4" patternUnits="userSpaceOnUse"><path fill="#495470" d="M0 0h8v4H0z"/><path fill="#ffae32" d="M4 0h3L3 4H0z"/></pattern>
+</defs>
+<path fill="url(#belt)" d="M5 20h210v4H5z"/>
+<use href="#star" x="32" y="13"/><use href="#star" x="183" y="9"/><use href="#star" x="130" y="11"/>
+<path stroke="#c68d52" stroke-dasharray="2 3" fill="none" d="M45 14h25l8 -6h12m46 7h14l6 -5h7"/>
+<path fill="#95b5dc" d="M160 8l16 -6 -6 13 -4 -4 -2 3v-4z"/><path fill="#ffe9bc" d="M160 8l16 -6 -12 8zM166 11l10 -9 -6 13z"/>
+<path fill="#be642e" d="M92 10h12v10H92z"/><path fill="#f2ac59" d="M92 10h11v8H92z"/><path fill="#ffe5a9" d="M96 10h3v4h-3z"/>
+<g transform="translate(104 0)">
+<path fill="#bf3825" d="M4 14h16v4H4zM2 17h5v2H4v1H2zM17 17h5v3h-2v-1h-3zM7 18h2v2H7zM15 18h2v2h-2z"/>
+<path fill="#ff5b24" d="M5 9h14v2h2v5h-3v2H6v-2H3v-5h2zM0 9h2v2h1v-1h1v5H1v-1H0zM21 10h1v1h1V9h2v5h-1v1h-3z"/>
+<path fill="#271b2c" d="M7 11h2v3H7zM15 11h2v3h-2zM10 14h1v1h2v-1h1v2h-4z"/>
+<path fill="#fe920d" d="M4 8h2V5h2V3h8v2h2v3h2v2H4z"/><path fill="#ffce39" d="M4 8h16v1H4zM8 4h3v3H7V5h1zM12 2h2v5h-2z"/>
+</g></svg>

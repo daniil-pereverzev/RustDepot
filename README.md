@@ -1,2 +1,96 @@
-# RustDepot
-Self-hosted Telegram file distribution and catalog bot written in Rust.
+<p align="center">
+  <img src="docs/assets/rustdepot.png" width="100%" alt="RustDepot — a tiny crab running a Telegram file depot">
+</p>
+
+<p align="center">
+  <strong>Drop files into Telegram. Give your community a searchable catalog.</strong><br>
+  Host the bot yourself and manage the whole collection from the same chat.
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#pterodactyl">Pterodactyl</a> ·
+  <a href="docs/admin-guide.md">Admin guide</a> ·
+  <a href="https://github.com/daniil-pereverzev/RustDepot/releases">Releases</a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-1.88%2B-fc8d16?style=flat-square&amp;logo=rust" alt="Rust 1.88+">
+  <img src="https://img.shields.io/badge/Telegram-Bot_API-338abd?style=flat-square&amp;logo=telegram" alt="Telegram Bot API">
+  <img src="https://img.shields.io/badge/SQLite-WAL-52669b?style=flat-square&amp;logo=sqlite" alt="SQLite WAL">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-c66a37?style=flat-square" alt="MIT license"></a>
+</p>
+
+## ✨ Inside the depot
+
+**Publish once, file it in several places.** Say you have a prompt pack for Claude and Gemini. Upload the files once, list the pack under both models, and mark it *Tested* for Claude and *Untested* for Gemini. Update either status from `/admin`.
+
+| For your community · `/start` | For your team · `/admin` |
+| --- | --- |
+| Browse categories or search by tag, title and version | Attach several files, preview the card and publish |
+| Check compatibility before requesting a file | Replace files and change verification labels |
+| Find new releases in **Latest** | Customize the banner and [button icons](docs/custom-emoji.md) |
+| Switch between English, Українська and Русский | Resume an unfinished upload after a restart |
+
+Telegram delivers the files. SQLite keeps the catalog, settings and file references on your server. The bot uses outbound HTTPS only. You can run it without a domain or an open inbound port.
+
+## Quick start
+
+Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot`. Have your own numeric Telegram user ID handy for `OWNER_ID`.
+
+With **Rust 1.88+** installed, clone the repository.
+
+```sh
+git clone https://github.com/daniil-pereverzev/RustDepot.git
+cd RustDepot
+```
+
+Copy `.env.example` to `.env` with `Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` in Bash.
+
+Open `.env` and set these two values. Keep the file private.
+
+```dotenv
+BOT_TOKEN=your_botfather_token
+OWNER_ID=your_numeric_telegram_id
+```
+
+```sh
+cargo run --release --locked
+```
+
+Open your bot in Telegram. Send **`/start`** to see the catalog, then **`/admin`** to publish your first file. The bot creates its database in `./data` on first launch.
+
+## Pterodactyl
+
+[**View the Egg**](deploy/pterodactyl/egg.json) · [Installation guide](deploy/pterodactyl/README.md) · [Linux builds](https://github.com/daniil-pereverzev/RustDepot/releases)
+
+Once a stable Linux build is available, import the Egg, create a server and set `BOT_TOKEN` and `OWNER_ID`. The installer fetches the binary for **x86-64** or **ARM64**. Use a glibc image such as Debian or Ubuntu.
+
+With `AUTO_UPDATE=1` and `APP_VERSION=latest`, the startup script checks for updates **when you restart the server**. Set `APP_VERSION` to a release tag to pin a version.
+
+> [!NOTE]
+> Live Telegram and Pterodactyl checks are still pending. Review the [deployment checklist](deploy/pterodactyl/README.md) before using the Egg in production.
+
+<details>
+<summary><strong>Configuration and backups</strong></summary>
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATA_DIR` | `./data` | Persistent directory for `rustdepot.db` |
+| `DEFAULT_LOCALE` | `en` | Initial language · `en`, `uk` or `ru` |
+| `RUST_LOG` | `info` | Log verbosity |
+
+Use the [backup guide](docs/backups.md) to copy a running database safely. Telegram file references belong to the bot that received them. Restoring the catalog under a different bot won't transfer its files.
+
+</details>
+
+<p align="center">
+  <img src="docs/assets/dispatch.svg" width="440" alt="">
+</p>
+
+<p align="center">
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
