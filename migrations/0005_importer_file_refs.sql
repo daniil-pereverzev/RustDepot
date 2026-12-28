@@ -14,5 +14,18 @@ ALTER TABLE import_item_files
 ALTER TABLE import_item_files
     ADD COLUMN file_unique_id TEXT;
 
+-- Backfill rows written by pre-0005 builds before creating the unique index.
+-- Every legacy row received the column defaults (0, 0), so an item with two
+-- or more attachments would collide on (item_id, 0, 0) and the index creation
+-- would fail, blocking startup on any populated 0004 database. Legacy rows
+-- predate per-message keys and their real message id is not recoverable, so
+-- each gets a distinct synthetic key derived from its row id. Negative values
+-- can never collide with real Telegram message ids (always positive), so
+-- legacy rows simply never match the reuse lookup and are re-uploaded once
+-- on the next processing of their item; the safety verdicts stay visible.
+UPDATE import_item_files
+SET source_message_id = -id
+WHERE source_message_id = 0;
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_import_item_files_key
     ON import_item_files (item_id, source_message_id, attachment_index);

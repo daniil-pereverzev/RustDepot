@@ -6,7 +6,7 @@
 //! external providers require the owner role, checked here in the service
 //! layer in addition to the handler-level checks.
 
-use sqlx::SqlitePool;
+use sqlx::{Acquire, SqlitePool};
 
 use crate::database::repositories::importer::UsageRepo;
 use crate::database::repositories::settings::SettingsRepo;
@@ -231,41 +231,65 @@ pub async fn ai_usage_today(pool: &SqlitePool) -> Result<Option<AiUsage>> {
     UsageRepo::get_day(&mut conn, &day_key(now_unix())).await
 }
 
-/// Budget gate checked BEFORE every AI request. Returns the machine-readable
-/// reason when the request must not be sent.
-pub async fn check_ai_budget(pool: &SqlitePool, settings: &ImporterSettings) -> Result<()> {
+/// Budget gate evaluated BEFORE every AI request. Unlike a plain read-check,
+/// this RESERVES the request slot atomically (single upsert guarded by both
+/// daily caps), so concurrent runs cannot pass the gate simultaneously and
+/// overshoot the budget. The cost cap is evaluated on the accumulated token
+/// totals, which keeps the estimate accurate to under one cent per day.
+/// Returns the machine-readable reason when the request must not be sent.
+pub async fn reserve_ai_request(pool: &SqlitePool, settings: &ImporterSettings) -> Result<()> {
     if !settings.ai_enabled {
         return Err(AppError::forbidden("ai_disabled"));
     }
-    let usage = ai_usage_today(pool).await?;
-    let (requests, cost_cents) = usage.map(|u| (u.requests, u.cost_cents)).unwrap_or((0, 0));
-    if requests >= settings.ai_max_requests_per_day {
+    if settings.ai_max_requests_per_day <= 0 {
         return Err(AppError::forbidden("ai_request_cap_reached"));
     }
-    if cost_cents >= settings.ai_daily_budget_cents {
+    if settings.ai_daily_budget_cents <= 0 {
         return Err(AppError::forbidden("ai_budget_exhausted"));
+    }
+    let day = day_key(now_unix());
+    let mut conn = pool.acquire().await?;
+    let reserved = UsageRepo::reserve_request(
+        &mut conn,
+        &day,
+        settings.ai_max_requests_per_day,
+        settings.price_input_cents_per_mtok,
+        settings.price_output_cents_per_mtok,
+        settings.ai_daily_budget_cents,
+    )
+    .await?;
+    if reserved == 0 {
+        // A cap is reached; read the row back to report the exact reason.
+        let usage = UsageRepo::get_day(&mut conn, &day).await?;
+        let reason = match usage {
+            Some(usage) if usage.requests >= settings.ai_max_requests_per_day => {
+                "ai_request_cap_reached"
+            }
+            _ => "ai_budget_exhausted",
+        };
+        return Err(AppError::forbidden(reason));
     }
     Ok(())
 }
 
-/// Record one completed AI request's usage (called after the provider
-/// responds, successful or not — the request still cost tokens when the
-/// provider reports usage).
+/// Record one completed AI request's token usage (the request slot itself
+/// was already counted by [`reserve_ai_request`], so error paths cannot lose
+/// the count). The day's estimated cost is recomputed from the accumulated
+/// totals inside the same upsert.
 pub async fn record_ai_usage(
     pool: &SqlitePool,
     settings: &ImporterSettings,
     prompt_tokens: i64,
     completion_tokens: i64,
 ) -> Result<()> {
-    let cost = settings.estimate_cost_cents(prompt_tokens, completion_tokens);
     let mut conn = pool.acquire().await?;
-    UsageRepo::add(
+    UsageRepo::record_tokens(
         &mut conn,
         &day_key(now_unix()),
-        1,
         prompt_tokens,
         completion_tokens,
-        cost,
+        settings.price_input_cents_per_mtok,
+        settings.price_output_cents_per_mtok,
     )
     .await
 }
@@ -555,22 +579,49 @@ pub async fn toggle_source_allow_ai(
 }
 
 /// Reset one item to pending so the next run reprocesses it (explicit admin
-/// retry). Owner-only. Works for failed/skipped items and for imported items
-/// whose material was deleted (material_id NULL); a live imported material is
-/// never touched — delete it first if a re-import is intended.
+/// retry). Owner-only. Album integrity: an album is ONE logical post, so
+/// retrying any member resets the WHOLE album (a lone member reprocessed on
+/// its own could create a duplicate material from a subset of the album).
+/// The retry is refused when any album member is imported and linked to a
+/// live material — delete the material first if a re-import is intended.
+/// Legacy rows without a stored album id that carry the "album_merged" note
+/// are refused as well: without the group id the album cannot be
+/// reassembled safely.
 pub async fn retry_item(pool: &SqlitePool, actor_id: i64, item_id: i64) -> Result<()> {
     crate::services::admins::require_owner(pool, actor_id).await?;
     let mut conn = pool.acquire().await?;
     let item = ItemRepo::require(&mut conn, item_id).await?;
-    if item.status() == ItemStatus::Imported && item.material_id.is_some() {
+    let targets = match item.grouped_id {
+        Some(grouped_id) => {
+            ItemRepo::list_album_members(&mut conn, item.source_id, grouped_id).await?
+        }
+        None => {
+            if item.error == "album_merged" {
+                return Err(AppError::conflict(
+                    "item was merged into an album; retry the album primary or delete the material and re-import",
+                ));
+            }
+            vec![item.clone()]
+        }
+    };
+    if targets
+        .iter()
+        .any(|t| t.status() == ItemStatus::Imported && t.material_id.is_some())
+    {
         return Err(AppError::conflict(
             "item is imported and linked to a live material; delete the material first",
         ));
     }
-    if item.status() == ItemStatus::Pending {
+    if targets.iter().all(|t| t.status() == ItemStatus::Pending) {
         return Err(AppError::conflict("item is already pending"));
     }
-    ItemRepo::reset_to_pending(&mut conn, item_id).await?;
+    // The whole album resets in ONE transaction (AGENTS.md §9): a partial
+    // reset would leave the album half-retryable.
+    let mut tx = conn.begin().await?;
+    for target in &targets {
+        ItemRepo::reset_to_pending(&mut tx, target.id).await?;
+    }
+    tx.commit().await?;
     drop(conn);
     crate::services::audit::log_lossy(
         pool,
@@ -578,7 +629,7 @@ pub async fn retry_item(pool: &SqlitePool, actor_id: i64, item_id: i64) -> Resul
         "importer.item_retry",
         &item_id.to_string(),
         "ok",
-        "",
+        &format!("album_members_reset={}", targets.len()),
     )
     .await;
     Ok(())

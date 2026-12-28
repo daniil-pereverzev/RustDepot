@@ -162,13 +162,46 @@ fn group_is_forum(group: &grammers_client::peer::Group) -> bool {
     matches!(&group.raw, tl::enums::Chat::Channel(channel) if channel.forum)
 }
 
+/// Forum topic id of a raw TL message.
+///
+/// Verified against the layer-233 TL schema and grammers 0.12: a message
+/// posted inside a forum topic carries a reply header whose
+/// `reply_to_top_id` is the topic id (the topic root message id); grammers'
+/// `Message::reply_header()` exposes that raw header for both regular and
+/// service messages. Messages of the General topic carry no reply header at
+/// all, and story replies use a different header constructor — both map to
+/// `None`, which the shared [`topic_matches`] convention treats as the
+/// General topic. A pure function of the raw message so the detection rules
+/// are unit-tested against real TL structures.
+fn topic_id_of(raw: &tl::enums::Message) -> Option<i64> {
+    let reply_to = match raw {
+        tl::enums::Message::Message(m) => &m.reply_to,
+        tl::enums::Message::Service(m) => &m.reply_to,
+        tl::enums::Message::Empty(_) => return None,
+    };
+    match reply_to {
+        Some(tl::enums::MessageReplyHeader::Header(header)) => {
+            header.reply_to_top_id.map(i64::from)
+        }
+        // Story replies and header-less messages have no forum topic.
+        _ => None,
+    }
+}
+
+/// Whether the raw message is protected content (TL `noforwards`): the chat
+/// restricts saving/forwarding, so the importer must never re-upload or
+/// redistribute it through the catalog.
+fn is_protected(raw: &tl::enums::Message) -> bool {
+    match raw {
+        tl::enums::Message::Message(m) => m.noforwards,
+        _ => false,
+    }
+}
+
 /// Map a grammers message to the source format.
 fn map_message(message: &grammers_client::message::Message) -> SourceMessage {
-    let topic_id = message.reply_header().and_then(|header| match header {
-        tl::enums::MessageReplyHeader::Header(header) => header.reply_to_top_id,
-        _ => None,
-    });
-    let topic_id = topic_id.map(i64::from);
+    let topic_id = topic_id_of(&message.raw);
+    let protected = is_protected(&message.raw);
     let attachments = message
         .media()
         .as_ref()
@@ -182,6 +215,7 @@ fn map_message(message: &grammers_client::message::Message) -> SourceMessage {
         attachments,
         grouped_id: message.grouped_id(),
         topic_id,
+        protected,
     }
 }
 
@@ -496,6 +530,11 @@ impl ImportSource for TelegramSource {
                 .next()
                 .flatten()
                 .ok_or(SourceError::NotFound)?;
+            // Defense in depth on top of the pipeline's group-level gate:
+            // protected content is never downloaded for redistribution.
+            if is_protected(&message.raw) {
+                return Err(SourceError::AccessDenied);
+            }
             let media = message.media().ok_or(SourceError::NotFound)?;
             let mut iter = self.client.iter_download(&media);
             let mut out = Vec::new();
@@ -601,5 +640,162 @@ mod tests {
         assert!(!topic_matches(None, Some(5)));
         assert!(topic_matches(None, Some(GENERAL_TOPIC_ID)));
         assert!(!topic_matches(Some(5), Some(GENERAL_TOPIC_ID)));
+    }
+
+    // ----- topic detection against real TL structures (layer 233) -----
+
+    fn peer() -> tl::enums::Peer {
+        tl::enums::Peer::User(tl::types::PeerUser { user_id: 1 })
+    }
+
+    fn reply_header(top_id: Option<i32>, msg_id: Option<i32>) -> tl::enums::MessageReplyHeader {
+        tl::enums::MessageReplyHeader::Header(tl::types::MessageReplyHeader {
+            reply_to_scheduled: false,
+            forum_topic: top_id.is_some(),
+            quote: false,
+            reply_to_ephemeral: false,
+            reply_to_msg_id: msg_id,
+            reply_to_peer_id: None,
+            reply_from: None,
+            reply_media: None,
+            reply_to_top_id: top_id,
+            quote_text: None,
+            quote_entities: None,
+            quote_offset: None,
+            todo_item_id: None,
+            poll_option: None,
+            quote_rich: None,
+        })
+    }
+
+    fn raw_message(
+        reply_to: Option<tl::enums::MessageReplyHeader>,
+        noforwards: bool,
+    ) -> tl::enums::Message {
+        tl::enums::Message::Message(tl::types::Message {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            post: false,
+            from_scheduled: false,
+            legacy: false,
+            edit_hide: false,
+            pinned: false,
+            noforwards,
+            invert_media: false,
+            offline: false,
+            video_processing_pending: false,
+            paid_suggested_post_stars: false,
+            paid_suggested_post_ton: false,
+            id: 10,
+            from_id: None,
+            from_boosts_applied: None,
+            from_rank: None,
+            peer_id: peer(),
+            saved_peer_id: None,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            guestchat_via_from: None,
+            reply_to,
+            date: 1_700_000_000,
+            message: String::new(),
+            media: None,
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            summary_from_language: None,
+            rich_message: None,
+        })
+    }
+
+    #[test]
+    fn topic_id_comes_only_from_the_reply_top_id() {
+        // A reply inside forum topic 5: reply_to_msg_id is the replied
+        // message, reply_to_top_id is the topic — only the latter counts.
+        let raw = raw_message(Some(reply_header(Some(5), Some(3))), false);
+        assert_eq!(topic_id_of(&raw), Some(5));
+
+        // A plain reply (no topic): top id absent -> General topic.
+        let raw = raw_message(Some(reply_header(None, Some(3))), false);
+        assert_eq!(topic_id_of(&raw), None);
+
+        // No reply header at all.
+        let raw = raw_message(None, false);
+        assert_eq!(topic_id_of(&raw), None);
+
+        // Story replies use a different constructor and have no topic.
+        let raw = raw_message(
+            Some(tl::enums::MessageReplyHeader::MessageReplyStoryHeader(
+                tl::types::MessageReplyStoryHeader {
+                    peer: peer(),
+                    story_id: 7,
+                },
+            )),
+            false,
+        );
+        assert_eq!(topic_id_of(&raw), None);
+
+        // Empty messages carry no topic.
+        let raw = tl::enums::Message::Empty(tl::types::MessageEmpty {
+            id: 1,
+            peer_id: None,
+        });
+        assert_eq!(topic_id_of(&raw), None);
+    }
+
+    #[test]
+    fn service_messages_in_topics_are_detected() {
+        // Service messages (e.g. topic lifecycle events) also carry a reply
+        // header with the top id.
+        let raw = tl::enums::Message::Service(tl::types::MessageService {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: false,
+            silent: false,
+            post: false,
+            legacy: false,
+            id: 11,
+            from_id: None,
+            peer_id: peer(),
+            saved_peer_id: None,
+            reply_to: Some(reply_header(Some(9), None)),
+            date: 1_700_000_000,
+            action: tl::enums::MessageAction::Empty,
+            reactions: None,
+            ttl_period: None,
+        });
+        assert_eq!(topic_id_of(&raw), Some(9));
+    }
+
+    #[test]
+    fn protected_content_flag_comes_from_noforwards() {
+        let raw = raw_message(None, true);
+        assert!(is_protected(&raw));
+        let raw = raw_message(None, false);
+        assert!(!is_protected(&raw));
+        // Service and empty messages are never flagged.
+        let raw = tl::enums::Message::Empty(tl::types::MessageEmpty {
+            id: 1,
+            peer_id: None,
+        });
+        assert!(!is_protected(&raw));
     }
 }

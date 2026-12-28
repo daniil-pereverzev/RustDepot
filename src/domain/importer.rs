@@ -434,6 +434,11 @@ pub struct ImportItem {
     pub attempts: i64,
     pub processed_at: Option<i64>,
     pub created_at: i64,
+    /// Source album id (Telegram grouped_id) when this message belongs to an
+    /// album; NULL for single messages and rows written before migration 0006.
+    /// Album members are one logical post: retries and reprocessing must
+    /// always treat them as a whole, never as independent messages.
+    pub grouped_id: Option<i64>,
 }
 
 impl ImportItem {

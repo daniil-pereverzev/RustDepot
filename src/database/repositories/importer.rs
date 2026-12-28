@@ -238,18 +238,22 @@ pub struct NewItemFile<'a> {
 
 impl ItemRepo {
     /// Insert a pending item unless (source, message) was already seen.
-    /// Returns the row and whether it was just created.
+    /// Returns the row and whether it was just created. `grouped_id` is the
+    /// source album id (None for single messages); rows written before
+    /// migration 0006 get it backfilled on first sight so album integrity
+    /// holds for legacy data too.
     pub async fn get_or_create_pending(
         conn: &mut SqliteConnection,
         source_id: i64,
         source_message_id: i64,
         message_date: i64,
         content_sha256: &str,
+        grouped_id: Option<i64>,
     ) -> Result<(ImportItem, bool)> {
         let inserted = sqlx::query(
             "INSERT INTO import_items \
-             (source_id, source_message_id, message_date, content_sha256, status, created_at) \
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5) \
+             (source_id, source_message_id, message_date, content_sha256, status, created_at, grouped_id) \
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6) \
              ON CONFLICT (source_id, source_message_id) DO NOTHING",
         )
         .bind(source_id)
@@ -257,11 +261,22 @@ impl ItemRepo {
         .bind(message_date)
         .bind(content_sha256)
         .bind(now_unix())
+        .bind(grouped_id)
         .execute(&mut *conn)
         .await?
         .rows_affected()
             > 0;
-        let item = Self::require_by_message(conn, source_id, source_message_id).await?;
+        let mut item = Self::require_by_message(conn, source_id, source_message_id).await?;
+        if item.grouped_id.is_none() && grouped_id.is_some() {
+            sqlx::query(
+                "UPDATE import_items SET grouped_id = ?2 WHERE id = ?1 AND grouped_id IS NULL",
+            )
+            .bind(item.id)
+            .bind(grouped_id)
+            .execute(&mut *conn)
+            .await?;
+            item.grouped_id = grouped_id;
+        }
         Ok((item, inserted))
     }
 
@@ -477,6 +492,24 @@ impl ItemRepo {
                     .await?
             }
         })
+    }
+
+    /// All items of one source album (same grouped_id), oldest message first.
+    /// Album members are one logical post: retries and guards operate on the
+    /// whole set, never on a single member.
+    pub async fn list_album_members(
+        conn: &mut SqliteConnection,
+        source_id: i64,
+        grouped_id: i64,
+    ) -> Result<Vec<ImportItem>> {
+        Ok(sqlx::query_as::<_, ImportItem>(
+            "SELECT * FROM import_items WHERE source_id = ?1 AND grouped_id = ?2 \
+             ORDER BY source_message_id",
+        )
+        .bind(source_id)
+        .bind(grouped_id)
+        .fetch_all(&mut *conn)
+        .await?)
     }
 
     /// Status counters of one source for the admin stats view.
@@ -799,29 +832,65 @@ impl UsageRepo {
         )
     }
 
-    /// Increment the daily counters (upsert).
-    pub async fn add(
+    /// Atomically reserve one AI request slot for the UTC day. The request
+    /// counter is incremented only when both daily caps still allow another
+    /// request, so concurrent runs cannot pass the gate simultaneously and
+    /// overshoot the budget. Returns the number of rows written:
+    /// 1 = reserved, 0 = a cap is reached (caller reads the row back for the
+    /// exact reason). The cost gate derives the estimated cost from the
+    /// accumulated token TOTALS (one division on the totals) so many small
+    /// requests cannot round their cost down to zero; REAL arithmetic avoids
+    /// integer overflow on admin-provided prices.
+    pub async fn reserve_request(
         conn: &mut SqliteConnection,
         day: &str,
-        requests: i64,
+        max_requests: i64,
+        price_input_cents_per_mtok: i64,
+        price_output_cents_per_mtok: i64,
+        daily_budget_cents: i64,
+    ) -> Result<u64> {
+        Ok(sqlx::query(
+            "INSERT INTO import_ai_usage (day, requests, prompt_tokens, completion_tokens, cost_cents) \
+             VALUES (?1, 1, 0, 0, 0) \
+             ON CONFLICT (day) DO UPDATE SET requests = requests + 1 \
+             WHERE requests < ?2 \
+               AND (prompt_tokens * 1.0 * ?3 + completion_tokens * 1.0 * ?4) / 1000000.0 < ?5",
+        )
+        .bind(day)
+        .bind(max_requests)
+        .bind(price_input_cents_per_mtok)
+        .bind(price_output_cents_per_mtok)
+        .bind(daily_budget_cents)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected())
+    }
+
+    /// Record the token usage of an already-reserved request and recompute
+    /// the day's estimated cost from the accumulated totals (accurate to
+    /// under one cent per day, unlike per-request rounding).
+    pub async fn record_tokens(
+        conn: &mut SqliteConnection,
+        day: &str,
         prompt_tokens: i64,
         completion_tokens: i64,
-        cost_cents: i64,
+        price_input_cents_per_mtok: i64,
+        price_output_cents_per_mtok: i64,
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO import_ai_usage (day, requests, prompt_tokens, completion_tokens, cost_cents) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
+             VALUES (?1, 0, ?2, ?3, 0) \
              ON CONFLICT (day) DO UPDATE SET \
-                 requests = requests + excluded.requests, \
                  prompt_tokens = prompt_tokens + excluded.prompt_tokens, \
                  completion_tokens = completion_tokens + excluded.completion_tokens, \
-                 cost_cents = cost_cents + excluded.cost_cents",
+                 cost_cents = CAST(((prompt_tokens + excluded.prompt_tokens) * 1.0 * ?4 \
+                     + (completion_tokens + excluded.completion_tokens) * 1.0 * ?5) / 1000000.0 AS INTEGER)",
         )
         .bind(day)
-        .bind(requests)
         .bind(prompt_tokens)
         .bind(completion_tokens)
-        .bind(cost_cents)
+        .bind(price_input_cents_per_mtok)
+        .bind(price_output_cents_per_mtok)
         .execute(&mut *conn)
         .await?;
         Ok(())

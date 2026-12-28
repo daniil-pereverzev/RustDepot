@@ -430,7 +430,7 @@ async fn owner_retry_button_resets_failed_item() {
         let mut conn = t.db.conn().await;
         let (item, _) =
             rustdepot::database::repositories::importer::ItemRepo::get_or_create_pending(
-                &mut conn, source_id, 77, 0, "sha",
+                &mut conn, source_id, 77, 0, "sha", None,
             )
             .await
             .expect("item");

@@ -127,6 +127,7 @@ impl Pipeline {
                 message.id,
                 message.date,
                 content_hash,
+                message.grouped_id,
             )
             .await
             .ok()?;

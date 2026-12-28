@@ -12,10 +12,19 @@
 //!   with the dying run (no duplicate materials);
 //! - registration, spawn and handle storage happen under one lock hold, so
 //!   stop can never detach an untracked task;
+//! - termination is delegated to a dedicated reaper task that OWNS the join
+//!   handle: even when the stop future itself is dropped (handler abort,
+//!   shutdown race), the reaper still terminates the run, cleans up the run
+//!   row and unregisters the entry — task ownership is never lost;
 //! - run tasks are panic-isolated and always remove themselves from the
 //!   registry (sequence-guarded), so a panic never wedges a source;
 //! - stop waits for actual task termination (also after abort) before
-//!   returning, so no commit can land after a new run was allowed to start.
+//!   returning, so no commit can land after a new run was allowed to start;
+//! - a forced abort never leaves a `running` row behind: the reaper marks
+//!   the source's stale run rows failed before unregistering;
+//! - `stop_all` closes the registry for good: a stopped controller never
+//!   accepts new runs (a module restart builds a fresh controller), so no
+//!   run can start on a stopped module whose resources were released.
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -40,7 +49,8 @@ pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
 struct RunningRun {
     seq: u64,
     cancel: CancellationToken,
-    /// Taken by stop while the entry stays registered (stopping).
+    /// Taken by a stop while the entry stays registered (stopping); the
+    /// taken handle is immediately moved into a reaper task.
     handle: Option<JoinHandle<()>>,
     /// Set when a stop was requested; the entry stays until the task exits.
     stopping: bool,
@@ -51,10 +61,12 @@ pub struct RunRegistry {
     runs: Mutex<HashMap<i64, RunningRun>>,
     next_seq: AtomicU64,
     semaphore: Arc<tokio::sync::Semaphore>,
-    /// False while `stop_all` is draining: new starts are rejected so a
-    /// manual run cannot slip into the snapshot window of a module stop.
+    /// Grace period before a cancelled run task is force-aborted.
+    stop_grace: Duration,
+    /// False once `stop_all` has run: the controller is closed for good and
+    /// never accepts new starts (a module restart builds a fresh registry).
     /// Accessed only while holding the runs lock (atomic with insert /
-    /// snapshot). Restored to true when stop_all finishes.
+    /// snapshot).
     accepting: AtomicBool,
 }
 
@@ -64,8 +76,15 @@ impl RunRegistry {
             runs: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(1),
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
+            stop_grace: STOP_GRACE,
             accepting: AtomicBool::new(true),
         }
+    }
+
+    /// Test hook: shorter grace period so abort paths stay fast.
+    pub fn with_stop_grace(mut self, grace: Duration) -> Self {
+        self.stop_grace = grace;
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i64, RunningRun>> {
@@ -126,9 +145,10 @@ impl RunController {
     }
 
     /// Spawn a run for one source. Fails when the source already has an
-    /// in-flight (or stopping) run or the global concurrency bound is
-    /// reached. The permit, the registry entry and the task handle are
-    /// established atomically under one lock hold.
+    /// in-flight (or stopping) run, the global concurrency bound is
+    /// reached, or the controller was closed by `stop_all`. The permit, the
+    /// registry entry and the task handle are established atomically under
+    /// one lock hold.
     pub fn start_run(&self, source_id: i64, trigger: RunTrigger) -> Result<()> {
         let permit = self
             .registry
@@ -140,7 +160,7 @@ impl RunController {
         let cancel = CancellationToken::new();
         let mut runs = self.registry.lock();
         if !self.registry.accepting.load(Ordering::SeqCst) {
-            return Err(AppError::conflict("the module is stopping"));
+            return Err(AppError::conflict("the module is stopped"));
         }
         if runs.contains_key(&source_id) {
             return Err(AppError::conflict(
@@ -210,6 +230,44 @@ impl RunController {
         Ok(())
     }
 
+    /// Spawn the reaper that owns a taken join handle: wait out the grace
+    /// period, abort if needed, wait for actual termination, clean up stale
+    /// run rows after a forced abort, then unregister the entry. Because the
+    /// reaper is its own task, dropping the stop future that spawned it can
+    /// never detach the run task or wedge the registry entry.
+    fn spawn_reaper(
+        &self,
+        source_id: i64,
+        seq: u64,
+        handle: JoinHandle<()>,
+        abort_reason: &'static str,
+    ) -> JoinHandle<()> {
+        let registry = self.registry.clone();
+        let pipeline = self.pipeline.clone();
+        let grace = registry.stop_grace;
+        tokio::spawn(async move {
+            let aborted = terminate(handle, grace).await;
+            if aborted {
+                // The task was force-aborted mid-run: run_source never got to
+                // finish its run row, so mark the source's stale `running`
+                // rows failed here. The registry entry is still present, so
+                // no new run of this source can interleave with the cleanup.
+                if let Ok(mut conn) = pipeline.pool().acquire().await
+                    && let Err(err) =
+                        crate::database::repositories::importer::RunRepo::fail_running_for_source(
+                            &mut conn,
+                            source_id,
+                            abort_reason,
+                        )
+                        .await
+                {
+                    tracing::warn!(%err, source_id, "failed to mark aborted run rows");
+                }
+            }
+            registry.remove_if(source_id, seq);
+        })
+    }
+
     /// Cancel one source's run: mark it stopping, signal cancellation, wait
     /// out the grace period, then abort and wait for actual termination.
     /// The registry entry is kept until the task is gone, so a new run of
@@ -224,7 +282,8 @@ impl RunController {
             run.stopping = true;
             (
                 run.cancel.clone(),
-                // Take the handle out; the entry itself stays registered.
+                // Take the handle out; the entry itself stays registered and
+                // the reaper task takes ownership of the handle.
                 run.handle.take(),
                 run.seq,
             )
@@ -232,13 +291,13 @@ impl RunController {
         cancel.cancel();
         match handle {
             Some(handle) => {
-                terminate(handle).await;
-                // The task removes itself on normal exit; after an abort it
-                // never runs, so remove the entry here (sequence-guarded).
-                self.registry.remove_if(source_id, seq);
+                let reaper = self.spawn_reaper(source_id, seq, handle, "interrupted: run stopped");
+                // Wait for the reaper; if THIS future is dropped, the reaper
+                // still finishes termination and unregisters the entry.
+                let _ = reaper.await;
             }
             None => {
-                // Another stop holds the handle and is waiting for the task.
+                // Another stop holds the handle (its reaper is working).
                 // Removing the entry here would reopen the source for a new
                 // run while the old task is still alive (duplicate materials),
                 // so wait for the holder to finish and remove it instead.
@@ -248,14 +307,17 @@ impl RunController {
         true
     }
 
-    /// Cancel every in-flight run (module stop). Entries stay registered
-    /// until each task has terminated. Returns the number of active runs.
+    /// Cancel every in-flight run (module stop) and close the registry:
+    /// after this, the controller never accepts new starts. Entries stay
+    /// registered until each task has terminated. Returns the number of
+    /// active runs.
     pub async fn stop_all(&self) -> usize {
         let stopping: Vec<(i64, CancellationToken, Option<JoinHandle<()>>, u64)> = {
             let mut runs = self.registry.lock();
             // Close the registry to new starts BEFORE snapshotting, under
             // the same lock start_run uses for its check+insert, so no run
-            // can slip into the drain window.
+            // can slip into the drain window. The registry stays closed
+            // after the drain: a stopped controller is never reopened.
             self.registry.accepting.store(false, Ordering::SeqCst);
             runs.iter_mut()
                 .map(|(id, run)| {
@@ -265,41 +327,63 @@ impl RunController {
                 .collect()
         };
         let count = stopping.len();
+        // Cancel every token and spawn every reaper before the first await,
+        // so dropping this future mid-drain can never detach a run task.
+        let mut reapers = Vec::with_capacity(stopping.len());
         for (source_id, cancel, handle, seq) in stopping {
             cancel.cancel();
             match handle {
-                Some(handle) => {
-                    terminate(handle).await;
-                    self.registry.remove_if(source_id, seq);
+                Some(handle) => reapers.push(self.spawn_reaper(
+                    source_id,
+                    seq,
+                    handle,
+                    "interrupted: module stopped",
+                )),
+                None => {
+                    // Another stop holds the handle; wait for its reaper.
+                    let registry = self.registry.clone();
+                    reapers.push(tokio::spawn(async move {
+                        wait_entry_gone_with(&registry, source_id, seq).await;
+                    }));
                 }
-                None => self.wait_entry_gone(source_id, seq).await,
             }
         }
-        self.registry.accepting.store(true, Ordering::SeqCst);
+        for reaper in reapers {
+            let _ = reaper.await;
+        }
         count
     }
 
     /// Bounded wait for an entry another stop is removing. Never removes the
-    /// entry itself: only the stop holding the task handle (or the task) may
-    /// do that, and only after the task has terminated.
+    /// entry itself: only the reaper holding the task handle (or the task)
+    /// may do that, and only after the task has terminated.
     async fn wait_entry_gone(&self, source_id: i64, seq: u64) {
-        let budget = STOP_GRACE * 2 + Duration::from_secs(1);
-        let start = std::time::Instant::now();
-        while self.registry.contains_seq(source_id, seq) && start.elapsed() < budget {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        wait_entry_gone_with(&self.registry, source_id, seq).await;
+    }
+}
+
+/// Bounded wait for an entry another stop is removing.
+async fn wait_entry_gone_with(registry: &RunRegistry, source_id: i64, seq: u64) {
+    let budget = registry.stop_grace * 2 + Duration::from_secs(1);
+    let start = std::time::Instant::now();
+    while registry.contains_seq(source_id, seq) && start.elapsed() < budget {
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
 /// Wait for a task to finish; after the grace period abort it and wait for
 /// the abort to take effect, so no code of the task runs after this returns.
-async fn terminate(mut handle: JoinHandle<()>) {
-    if tokio::time::timeout(STOP_GRACE, &mut handle).await.is_err() {
+/// Returns whether the task had to be force-aborted.
+async fn terminate(mut handle: JoinHandle<()>, grace: Duration) -> bool {
+    if tokio::time::timeout(grace, &mut handle).await.is_err() {
         handle.abort();
         // Awaiting an aborted handle returns once the task is actually
         // cancelled; this closes the window where a dying task could still
         // commit after a new run of the same source was allowed to start.
         let _ = handle.await;
+        true
+    } else {
+        false
     }
 }
 

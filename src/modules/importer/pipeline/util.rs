@@ -59,8 +59,38 @@ pub(crate) fn drain_groups(
     groups
 }
 
+/// Append one extracted TXT/MD text to the parser input within the TOTAL
+/// extraction budget (`max_total_text_bytes`). The cut always lands on a
+/// UTF-8 char boundary; text beyond the budget is dropped from the parser
+/// input only — the original file itself is preserved unchanged.
+pub(crate) fn push_extracted_text(
+    texts: &mut Vec<String>,
+    total_bytes: &mut usize,
+    text: &str,
+    cap_bytes: usize,
+) {
+    if text.is_empty() || *total_bytes >= cap_bytes {
+        return;
+    }
+    let budget = cap_bytes - *total_bytes;
+    let mut end = text.len().min(budget);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        return;
+    }
+    *total_bytes += end;
+    texts.push(text[..end].to_string());
+}
+
 /// Run one source call, honouring FloodWait with bounded, cancel-aware
 /// backoff. Other errors return immediately.
+///
+/// FloodWait means "retry after N seconds": the FULL requested wait is
+/// slept in cancel-aware slices of at most `max_slice` each, and only then
+/// is the call retried — retrying early is what Telegram penalizes with
+/// ever-longer waits. Repeated FloodWaits are bounded by `max_retries`.
 pub(crate) async fn flood_retry<T, F, Fut>(
     cancel: &CancellationToken,
     mut call: F,
@@ -69,15 +99,34 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::result::Result<T, SourceError>>,
 {
+    flood_retry_with(cancel, &mut call, MAX_FLOOD_SLEEP, MAX_FLOOD_RETRIES).await
+}
+
+/// [`flood_retry`] with injectable bounds (tests use millisecond scales).
+pub(crate) async fn flood_retry_with<T, F, Fut>(
+    cancel: &CancellationToken,
+    call: &mut F,
+    max_slice: Duration,
+    max_retries: u32,
+) -> std::result::Result<T, SourceError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, SourceError>>,
+{
     let mut retries = 0u32;
     loop {
         match call().await {
-            Err(SourceError::FloodWait(seconds)) if retries < MAX_FLOOD_RETRIES => {
+            Err(SourceError::FloodWait(seconds)) if retries < max_retries => {
                 retries += 1;
-                let sleep = Duration::from_secs(seconds.max(1)).min(MAX_FLOOD_SLEEP);
-                tokio::select! {
-                    () = tokio::time::sleep(sleep) => {}
-                    () = cancel.cancelled() => return Err(SourceError::Cancelled),
+                // Sleep the FULL requested wait in cancel-aware slices.
+                let mut remaining = Duration::from_secs(seconds.max(1));
+                while remaining > Duration::ZERO {
+                    let slice = remaining.min(max_slice);
+                    tokio::select! {
+                        () = tokio::time::sleep(slice) => {}
+                        () = cancel.cancelled() => return Err(SourceError::Cancelled),
+                    }
+                    remaining = remaining.saturating_sub(slice);
                 }
             }
             other => return other,
@@ -98,6 +147,7 @@ mod tests {
             attachments: Vec::new(),
             grouped_id,
             topic_id: None,
+            protected: false,
         }
     }
 
@@ -174,5 +224,101 @@ mod tests {
         assert_ne!(hash_a, group_content_hash(&group_c, 0));
         // Stable for identical input.
         assert_eq!(hash_a, group_content_hash(&group, 0));
+    }
+
+    #[test]
+    fn push_extracted_text_respects_cap_and_char_boundaries() {
+        let mut texts = Vec::new();
+        let mut total = 0usize;
+
+        // Empty input is ignored.
+        push_extracted_text(&mut texts, &mut total, "", 100);
+        assert!(texts.is_empty());
+        assert_eq!(total, 0);
+
+        // Under the cap: kept whole.
+        push_extracted_text(&mut texts, &mut total, "hello", 100);
+        assert_eq!(texts, vec!["hello".to_string()]);
+        assert_eq!(total, 5);
+
+        // Over the cap: truncated to the remaining budget.
+        push_extracted_text(&mut texts, &mut total, "0123456789", 12);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[1], "0123456");
+        assert_eq!(total, 12);
+
+        // A full cap ignores further text.
+        push_extracted_text(&mut texts, &mut total, "more", 12);
+        assert_eq!(texts.len(), 2);
+    }
+
+    #[test]
+    fn push_extracted_text_never_splits_a_multibyte_char() {
+        let mut texts = Vec::new();
+        let mut total = 0usize;
+        // "Категория" is 9 Cyrillic chars = 18 bytes in UTF-8.
+        push_extracted_text(&mut texts, &mut total, "Категория", 11);
+        assert_eq!(total, 10, "backs off to the last char boundary");
+        assert_eq!(texts[0], "Катег");
+        assert!(texts[0].is_char_boundary(texts[0].len()));
+    }
+
+    #[tokio::test]
+    async fn flood_retry_waits_the_full_floodwait_duration() {
+        // Regression: the old code slept min(seconds, max_slice) and retried
+        // early, hammering the API during the flood window. The full wait
+        // must elapse before the retry.
+        let cancel = CancellationToken::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut call = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                if calls.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                    Err(SourceError::FloodWait(1))
+                } else {
+                    Ok(42)
+                }
+            }
+        };
+        let start = std::time::Instant::now();
+        let result = flood_retry_with(
+            &cancel,
+            &mut call,
+            Duration::from_millis(50),
+            MAX_FLOOD_RETRIES,
+        )
+        .await;
+        assert!(matches!(result, Ok(42)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            start.elapsed() >= Duration::from_secs(1),
+            "full FloodWait honored, elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn flood_retry_sleep_is_cancellation_aware() {
+        let cancel = CancellationToken::new();
+        let mut call = || async { Err::<(), _>(SourceError::FloodWait(30)) };
+        let cancel2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel2.cancel();
+        });
+        let start = std::time::Instant::now();
+        let result = flood_retry_with(
+            &cancel,
+            &mut call,
+            Duration::from_millis(50),
+            MAX_FLOOD_RETRIES,
+        )
+        .await;
+        assert!(matches!(result, Err(SourceError::Cancelled)));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "cancel interrupts the flood sleep, elapsed {:?}",
+            start.elapsed()
+        );
     }
 }

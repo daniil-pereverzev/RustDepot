@@ -11,15 +11,21 @@ use crate::modules::importer::parsers::ai::AiParser;
 use crate::modules::importer::parsers::template::TemplateParser;
 use crate::modules::importer::providers::AiError;
 use crate::modules::importer::sources::SourceMessage;
-use crate::services::importer::{check_ai_budget, record_ai_usage};
+use crate::services::importer::{record_ai_usage, reserve_ai_request};
 
 /// Result of the parsing phase of one group.
 pub(crate) enum ParseOutcome {
     /// Boxed to keep the enum small (ParsedMeta is large).
     Meta(Box<ParsedMeta>),
-    /// Parser unavailable (no consent/configuration/budget): skip terminally.
-    Unavailable(String),
-    /// Retryable parser failure.
+    /// Parsing is impossible right now for a reason that is NOT a property
+    /// of the message content (AI not consented/configured, daily budget or
+    /// request cap reached). The group must NOT be terminally skipped: its
+    /// rows stay pending and the run pauses, so the next run (after the
+    /// budget resets or the admin fixes the configuration) retries it
+    /// automatically. Terminal skips are reserved for content-determined
+    /// outcomes only.
+    Defer(String),
+    /// Retryable parser failure (provider error, invalid response).
     Failed(String),
     Cancelled,
 }
@@ -49,7 +55,9 @@ impl Pipeline {
             }
             crate::domain::importer::ParserMode::Ai => {
                 if !ai_consented {
-                    return ParseOutcome::Unavailable("ai_not_consented".to_string());
+                    // Configuration state, not a content verdict: defer so the
+                    // publication is imported once the admin enables AI.
+                    return ParseOutcome::Defer("ai_not_consented".to_string());
                 }
                 self.run_ai(ctx, &primary.text).await
             }
@@ -60,15 +68,18 @@ impl Pipeline {
                     return ParseOutcome::Meta(Box::new(meta));
                 }
                 if !ai_consented {
+                    // AI deliberately off: the template result stands as final.
                     return ParseOutcome::Meta(Box::new(meta));
                 }
                 match self.run_ai(ctx, &primary.text).await {
                     ParseOutcome::Meta(ai_meta) if ai_meta.is_importable() => {
                         ParseOutcome::Meta(ai_meta)
                     }
-                    ParseOutcome::Meta(_) | ParseOutcome::Unavailable(_) => {
-                        ParseOutcome::Meta(Box::new(meta))
-                    }
+                    ParseOutcome::Meta(_) => ParseOutcome::Meta(Box::new(meta)),
+                    // Budget/cap reached: do NOT fall back to a possibly
+                    // incomplete template result that would be terminally
+                    // skipped — pause the run and retry when the budget resets.
+                    ParseOutcome::Defer(reason) => ParseOutcome::Defer(reason),
                     ParseOutcome::Failed(err) => {
                         // AI unavailable mid-run: the template result still
                         // stands (the bot and the template parser keep working).
@@ -81,18 +92,22 @@ impl Pipeline {
         }
     }
 
-    /// One AI parse with budget gate and usage accounting. The model receives
-    /// only the post text — never attachment contents, never secrets.
+    /// One AI parse with an atomic budget reservation and usage accounting.
+    /// The model receives only the post text — never attachment contents,
+    /// never secrets.
     pub(crate) async fn run_ai(&self, ctx: &GroupCtx<'_>, text: &str) -> ParseOutcome {
         let Some(provider) = &self.ai_provider else {
-            return ParseOutcome::Unavailable("ai_not_configured".to_string());
+            return ParseOutcome::Defer("ai_not_configured".to_string());
         };
-        if let Err(err) = check_ai_budget(&self.pool, ctx.settings).await {
+        // The reservation counts the request atomically against both daily
+        // caps BEFORE the provider call, so concurrent runs cannot overshoot
+        // and error paths cannot lose the count.
+        if let Err(err) = reserve_ai_request(&self.pool, ctx.settings).await {
             let reason = match err {
                 AppError::Forbidden(reason) => reason,
                 _ => "ai_budget_check_failed".to_string(),
             };
-            return ParseOutcome::Unavailable(reason);
+            return ParseOutcome::Defer(reason);
         }
         let parser = AiParser::new(provider.as_ref(), ctx.settings.ai_model.clone());
         match parser.parse_with_usage(text, ctx.cancel).await {
@@ -111,12 +126,8 @@ impl Pipeline {
             }
             Err(AiError::Cancelled) => ParseOutcome::Cancelled,
             Err(err) => {
-                // The request still happened and counts against the daily
-                // cap even when the response was unusable; token counts are
-                // unknown on error paths, so only the request is counted.
-                if let Err(usage_err) = record_ai_usage(&self.pool, ctx.settings, 0, 0).await {
-                    tracing::warn!(%usage_err, "failed to record ai request");
-                }
+                // The request was already counted by the reservation; token
+                // counts are unknown on error paths, so nothing more is added.
                 ParseOutcome::Failed(format!("ai: {err}"))
             }
         }

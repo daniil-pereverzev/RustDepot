@@ -12,6 +12,7 @@
 //!   and is never logged.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -94,6 +95,12 @@ pub struct FileSession {
     last_persist: Mutex<Option<Instant>>,
     /// Whether the session file already existed when opened.
     existed: bool,
+    /// Unique suffix for tmp files: grammers calls session mutations from
+    /// several sender tasks concurrently, so flushes can overlap. A shared
+    /// tmp name would let two flushes truncate/rename each other's file and
+    /// corrupt the session; a unique tmp name per flush makes every rename
+    /// an atomic last-writer-wins replace of a COMPLETE file.
+    flush_seq: AtomicU64,
 }
 
 impl FileSession {
@@ -122,6 +129,7 @@ impl FileSession {
                 data: Mutex::new(data),
                 last_persist: Mutex::new(None),
                 existed,
+                flush_seq: AtomicU64::new(0),
             }),
             existed,
         ))
@@ -143,6 +151,9 @@ impl FileSession {
     }
 
     /// Persist the current state immediately (atomic tmp+rename, 0600).
+    /// Safe under concurrent flushes: each flush writes its own uniquely
+    /// named tmp file and atomically renames it over the destination, so
+    /// the session file always holds one complete snapshot.
     pub fn flush(&self) -> Result<(), SessionFileError> {
         let snapshot = {
             let data = self.lock()?;
@@ -150,9 +161,13 @@ impl FileSession {
         };
         let bytes =
             serde_json::to_vec(&snapshot).map_err(|e| SessionFileError::Corrupt(e.to_string()))?;
-        let tmp = self.path.with_extension("session.tmp");
+        let seq = self.flush_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.path.with_extension(format!("session.{seq}.tmp"));
         write_secret_file(&tmp, &bytes)?;
-        replace_file(&tmp, &self.path)?;
+        if let Err(err) = replace_file(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
         *self
             .last_persist
             .lock()
@@ -424,11 +439,69 @@ mod tests {
         session.set_home_dc_id(2).await.unwrap(); // auth-critical: persists now
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "session file must be owner-only");
-        // A tmp file left by a simulated crash must also be owner-only.
-        let tmp = path.with_extension("session.tmp");
-        std::fs::write(&tmp, b"partial").unwrap();
+        // Flushes use unique tmp names and never leave them behind.
         session.flush().unwrap();
-        assert!(!tmp.exists(), "flush renames the tmp file away");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no tmp files left behind: {leftovers:?}"
+        );
+    }
+
+    /// F9a regression: grammers mutates the session from several tasks at
+    /// once. The old fixed tmp name let concurrent flushes rename over each
+    /// other (on Windows a plain rename even fails when the target exists),
+    /// which could corrupt the session file. Unique tmp names plus an
+    /// atomic replace keep every flush one complete snapshot.
+    #[tokio::test]
+    async fn concurrent_flushes_never_corrupt_the_session_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telegram.session");
+        let (session, _) = FileSession::open(path.clone()).await.unwrap();
+        let session = std::sync::Arc::new(session);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for worker in 0..8i32 {
+            let session = session.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for round in 0..25i32 {
+                    // set_home_dc_id persists immediately; the explicit
+                    // flush doubles the write pressure.
+                    session
+                        .set_home_dc_id(worker + round % 4 + 1)
+                        .await
+                        .unwrap();
+                    session.flush().unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        session.flush().unwrap();
+
+        // The file is one complete, parseable snapshot.
+        let (reopened, existed) = FileSession::open(path.clone()).await.unwrap();
+        assert!(existed);
+        let dc = reopened.home_dc_id().unwrap();
+        assert!((1..=8).contains(&dc), "sane home dc: {dc}");
+
+        // No tmp files left behind by any flush.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no tmp files left behind: {leftovers:?}"
+        );
     }
 
     #[test]

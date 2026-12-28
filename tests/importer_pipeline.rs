@@ -335,6 +335,7 @@ fn message(id: i64, text: &str) -> SourceMessage {
         attachments: Vec::new(),
         grouped_id: None,
         topic_id: None,
+        protected: false,
     }
 }
 
@@ -634,17 +635,37 @@ async fn auto_mode_uses_ai_only_when_template_incomplete_and_never_sends_attachm
 }
 
 #[tokio::test]
-async fn ai_mode_without_consent_skips_and_never_calls_ai() {
+async fn ai_mode_without_consent_defers_and_never_calls_ai() {
+    // Regression: AI-side unavailability must NOT terminally skip the
+    // publication. The item stays pending, the run pauses with a recorded
+    // reason, and a later run imports the message once consent is granted.
     let fx = Fixture::new(vec![message(1, "raw unstructured text")]).await;
     fx.set_mode(ParserMode::Ai, false).await;
     fx.enable_ai_instance().await;
     let summary = fx.run().await;
-    assert_eq!(summary.counters.skipped, 1);
+    assert_eq!(summary.counters.skipped, 0, "no terminal skip");
+    assert_eq!(summary.counters.imported, 0);
     assert_eq!(fx.ai.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        summary.status,
+        RunStatus::Cancelled,
+        "run pauses instead of skipping"
+    );
+    assert!(
+        summary.error.contains("ai_not_consented"),
+        "pause reason recorded: {}",
+        summary.error
+    );
     let item = fx.item(1).await;
-    assert_eq!(item.status(), ItemStatus::Skipped);
-    assert_eq!(item.error, "ai_not_consented");
+    assert_eq!(item.status(), ItemStatus::Pending, "item stays retryable");
+    assert_eq!(item.attempts, 0, "no attempt is burned by a defer");
     assert_eq!(fx.material_count().await, 0);
+
+    // Once the admin grants consent, the next run imports the message.
+    fx.set_mode(ParserMode::Ai, true).await;
+    let recovered = fx.run().await;
+    assert_eq!(recovered.counters.imported, 1, "deferred item is imported");
+    assert_eq!(fx.material_count().await, 1);
 }
 
 #[tokio::test]
@@ -1918,4 +1939,493 @@ async fn concurrent_stops_never_reopen_source_while_task_lives() {
     let after = controller.start_run(fx.source_id, RunTrigger::Manual);
     assert!(after.is_ok(), "start accepted after both stops returned");
     controller.stop_all().await;
+}
+
+/// F1 regression: TXT/MD attachments must be preserved as ORIGINAL files on
+/// the material (content unchanged), not only mined for text. The extracted
+/// text still feeds the template parser — here the category line lives only
+/// inside the .txt attachment, so the import succeeds solely because the
+/// text was extracted; the file itself must also reach the catalog.
+#[tokio::test]
+async fn text_attachments_are_preserved_as_original_files() {
+    // Template post with the category line missing from the message text.
+    let text = "Название: Переезд в новый чат\n\
+         Модели: ChatGPT, Claude\n\
+         Описание: Перенос контекста между диалогами\n\
+         Использование: Отправить в существующий диалог\n\
+         Язык: RU\n\
+         Статус: Tested";
+    let mut post = with_file(1, text, "notes.txt", "text/plain", "document");
+    post.attachments[0].size_bytes = Some(19);
+    let fx = Fixture::new(vec![post]).await;
+    // The missing template line lives inside the TXT attachment.
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), "Категория: ChatGPT\n".as_bytes().to_vec());
+
+    let summary = fx.run().await;
+    assert_eq!(
+        summary.counters.imported, 1,
+        "extracted TXT text completes the template: {summary:?}"
+    );
+    assert_eq!(fx.material_count().await, 1);
+    assert_eq!(
+        fx.uploader.calls.load(Ordering::SeqCst),
+        1,
+        "the original TXT bytes must be re-uploaded like any other file"
+    );
+
+    // The original file is on the material, with the bot file reference.
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Imported);
+    let mut conn = fx.db.conn().await;
+    let files = ItemRepo::list_files(&mut conn, item.id)
+        .await
+        .expect("item files");
+    assert_eq!(files.len(), 1, "one attachment record");
+    assert_eq!(files[0].file_name.as_deref(), Some("notes.txt"));
+    assert!(!files[0].is_rejected());
+    assert!(
+        files[0].file_id.is_some(),
+        "original TXT uploaded and referenced"
+    );
+    let material_files = rustdepot::database::repositories::materials::MaterialRepo::list_files(
+        &mut conn,
+        item.material_id.expect("material link"),
+    )
+    .await
+    .expect("material files");
+    assert_eq!(
+        material_files.len(),
+        1,
+        "the TXT original is attached to the catalog material"
+    );
+}
+
+/// F9c regression: content the source marks as protected (Telegram
+/// `noforwards` — the chat restricts saving/forwarding) must never be
+/// downloaded, re-uploaded or redistributed through the catalog.
+#[tokio::test]
+async fn protected_content_is_skipped_without_upload() {
+    let mut post = with_file(
+        1,
+        TEMPLATE_POST,
+        "secret.bin",
+        "application/octet-stream",
+        "document",
+    );
+    post.protected = true;
+    let fx = Fixture::new(vec![post]).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"AAAA".to_vec());
+
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.skipped, 1);
+    assert_eq!(summary.counters.imported, 0);
+    assert_eq!(fx.material_count().await, 0);
+    assert_eq!(
+        fx.source.download_calls.load(Ordering::SeqCst),
+        0,
+        "protected content is never downloaded"
+    );
+    assert_eq!(
+        fx.uploader.calls.load(Ordering::SeqCst),
+        0,
+        "protected content is never re-uploaded"
+    );
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Skipped);
+    assert!(
+        item.error.contains("protected_content"),
+        "reason visible for the admin: {}",
+        item.error
+    );
+}
+
+/// F7 regression (pipeline guard): reprocessing ONE member of an already
+/// imported album must never create a second material from a subset of the
+/// album. Simulates a partial reset (manual SQL or a legacy retry that only
+/// reset the member): the next run must recognize the album as done.
+#[tokio::test]
+async fn album_member_reprocess_never_creates_duplicate_material() {
+    // Both members carry a complete template text, so a lone reprocessed
+    // member WOULD be importable on its own — that is what makes the
+    // duplicate possible without the guard.
+    let messages = vec![
+        album_message(1, 7, TEMPLATE_POST, Some("a.bin")),
+        album_message(2, 7, TEMPLATE_POST, Some("b.bin")),
+    ];
+    let fx = Fixture::new(messages).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"aaaa".to_vec());
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((2, 0), b"bbbb".to_vec());
+
+    let first = fx.run().await;
+    assert_eq!(first.counters.imported, 1, "album imports as one post");
+    assert_eq!(fx.material_count().await, 1);
+    assert_eq!(fx.uploader.calls.load(Ordering::SeqCst), 2);
+
+    // Partial reset of ONLY the second member (what a member-scoped retry
+    // used to do). material_id of the primary stays set.
+    let member = fx.item(2).await;
+    {
+        let mut conn = fx.db.conn().await;
+        sqlx::query(
+            "UPDATE import_items SET status = 'pending', error = '', attempts = 0 \
+             WHERE id = ?1",
+        )
+        .bind(member.id)
+        .execute(&mut *conn)
+        .await
+        .expect("partial reset");
+    }
+
+    let second = fx.run().await;
+    assert_eq!(
+        fx.material_count().await,
+        1,
+        "no duplicate material from the album subset: {second:?}"
+    );
+    assert_eq!(
+        fx.uploader.calls.load(Ordering::SeqCst),
+        2,
+        "no re-upload of album files"
+    );
+    let member = fx.item(2).await;
+    assert_eq!(
+        member.status(),
+        ItemStatus::Skipped,
+        "reset member is terminally merged into the album material"
+    );
+    assert_eq!(member.error, "album_merged");
+}
+
+/// F7 regression (whole-album retry): when an album failed, retrying one
+/// member resets the WHOLE album so the next run re-imports it as one
+/// material with all of its files. The primary is attempt-exhausted here,
+/// so a member-scoped reset would reprocess the member alone.
+#[tokio::test]
+async fn failed_album_retry_reimports_as_one_material() {
+    let messages = vec![
+        album_message(1, 7, TEMPLATE_POST, Some("a.bin")),
+        album_message(2, 7, TEMPLATE_POST, Some("b.bin")),
+    ];
+    let fx = Fixture::new(messages).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"aaaa".to_vec());
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((2, 0), b"bbbb".to_vec());
+    // First run fails inside the upload, after registration.
+    fx.uploader.fail.store(true, Ordering::SeqCst);
+    let first = fx.run().await;
+    assert_eq!(first.counters.imported, 0);
+    assert_eq!(fx.item(1).await.status(), ItemStatus::Failed);
+    assert_eq!(fx.item(2).await.status(), ItemStatus::Failed);
+
+    // Exhaust the primary's attempts so a member-scoped reset would leave
+    // it terminal and reprocess only the member.
+    let primary = fx.item(1).await;
+    {
+        let mut conn = fx.db.conn().await;
+        sqlx::query("UPDATE import_items SET attempts = 3 WHERE id = ?1")
+            .bind(primary.id)
+            .execute(&mut *conn)
+            .await
+            .expect("exhaust primary");
+    }
+
+    // Admin retries through the SECOND member: the whole album resets.
+    let member = fx.item(2).await;
+    rustdepot::services::importer::retry_item(&fx.db.pool, OWNER_ID, member.id)
+        .await
+        .expect("album retry");
+    assert_eq!(fx.item(1).await.status(), ItemStatus::Pending);
+    assert_eq!(fx.item(2).await.status(), ItemStatus::Pending);
+
+    fx.uploader.fail.store(false, Ordering::SeqCst);
+    let second = fx.run().await;
+    assert_eq!(
+        second.counters.imported, 1,
+        "album re-imports as one post: {second:?}"
+    );
+    assert_eq!(fx.material_count().await, 1);
+    let primary = fx.item(1).await;
+    assert_eq!(primary.status(), ItemStatus::Imported);
+    let mut conn = fx.db.conn().await;
+    let material_files = rustdepot::database::repositories::materials::MaterialRepo::list_files(
+        &mut conn,
+        primary.material_id.expect("material link"),
+    )
+    .await
+    .expect("material files");
+    assert_eq!(
+        material_files.len(),
+        2,
+        "both album files on the single material"
+    );
+}
+
+/// F6c regression: when a run ignores cancellation and has to be force-
+/// aborted after the stop grace, its `running` row must not stay `running`
+/// forever — the reaper marks it failed with the interrupt reason.
+#[tokio::test]
+async fn stop_after_abort_leaves_no_running_row() {
+    let fx = Fixture::new(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    )])
+    .await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    *fx.source.block_download.lock().unwrap() = Some(notify);
+    fx.source
+        .ignore_cancel_download
+        .store(true, Ordering::SeqCst);
+
+    let registry = RunRegistry::new(2).with_stop_grace(std::time::Duration::from_millis(50));
+    let controller = RunController::new(Arc::new(fx.pipeline()), Arc::new(registry));
+    controller
+        .start_run(fx.source_id, RunTrigger::Manual)
+        .expect("run starts");
+    for _ in 0..100 {
+        if fx.source.download_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(fx.source.download_calls.load(Ordering::SeqCst) > 0);
+
+    // The stuck download ignores cancellation; the stop escalates to an
+    // abort after the (test-shortened) grace period.
+    assert!(controller.stop_run(fx.source_id).await, "run was active");
+    assert!(
+        !controller.registry().is_running(fx.source_id),
+        "registry entry removed after the abort"
+    );
+
+    let mut conn = fx.db.conn().await;
+    let runs = RunRepo::list_recent(&mut conn, Some(fx.source_id), 5, 0)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].status, "failed",
+        "aborted run row must not stay 'running': {:?}",
+        runs[0]
+    );
+    assert!(
+        runs[0].error.contains("interrupted"),
+        "interrupt reason recorded: {}",
+        runs[0].error
+    );
+}
+
+/// F6a regression: dropping the stop future mid-wait must not detach the
+/// run task from its termination path. The reaper owns the handle, so the
+/// entry is still removed and the run row is still closed.
+#[tokio::test]
+async fn dropped_stop_future_does_not_wedge_source() {
+    let fx = Fixture::new(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    )])
+    .await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    *fx.source.block_download.lock().unwrap() = Some(notify);
+    fx.source
+        .ignore_cancel_download
+        .store(true, Ordering::SeqCst);
+
+    let registry = RunRegistry::new(2).with_stop_grace(std::time::Duration::from_millis(200));
+    let controller = RunController::new(Arc::new(fx.pipeline()), Arc::new(registry));
+    controller
+        .start_run(fx.source_id, RunTrigger::Manual)
+        .expect("run starts");
+    for _ in 0..100 {
+        if fx.source.download_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(fx.source.download_calls.load(Ordering::SeqCst) > 0);
+
+    // Start the stop, let it take the handle and spawn the reaper, then
+    // drop the stop future (task abort) before the grace period elapses.
+    let controller2 = controller.clone();
+    let source_id = fx.source_id;
+    let stop = tokio::spawn(async move { controller2.stop_run(source_id).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    stop.abort();
+    let _ = stop.await;
+
+    // The reaper still terminates the task and unregisters the entry.
+    let mut unregistered = false;
+    for _ in 0..300 {
+        if !controller.registry().is_running(fx.source_id) {
+            unregistered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        unregistered,
+        "dropped stop future must not wedge the source forever"
+    );
+
+    let mut conn = fx.db.conn().await;
+    let runs = RunRepo::list_recent(&mut conn, Some(fx.source_id), 5, 0)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_ne!(
+        runs[0].status, "running",
+        "run row closed even though the stop future was dropped"
+    );
+    drop(conn);
+
+    // The controller still accepts new runs afterwards.
+    let again = controller.start_run(fx.source_id, RunTrigger::Manual);
+    assert!(again.is_ok(), "source usable after the dropped stop");
+    controller.stop_all().await;
+}
+
+/// F6b regression: a stopped controller never reopens — stop_all closes the
+/// registry for good, with or without active runs.
+#[tokio::test]
+async fn controller_stays_closed_after_stop_all() {
+    // No active runs: stop_all still closes the controller.
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    let controller = RunController::new(Arc::new(fx.pipeline()), Arc::new(RunRegistry::new(2)));
+    assert_eq!(controller.stop_all().await, 0);
+    let err = controller
+        .start_run(fx.source_id, RunTrigger::Manual)
+        .expect_err("stopped controller must reject starts");
+    assert!(
+        err.to_string().contains("stopped"),
+        "unexpected error: {err}"
+    );
+
+    // With an active run: the drain finishes and the controller stays closed.
+    let fx2 = Fixture::new(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    )])
+    .await;
+    fx2.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    *fx2.source.block_download.lock().unwrap() = Some(notify);
+    fx2.source
+        .ignore_cancel_download
+        .store(true, Ordering::SeqCst);
+    let registry = RunRegistry::new(2).with_stop_grace(std::time::Duration::from_millis(50));
+    let controller2 = RunController::new(Arc::new(fx2.pipeline()), Arc::new(registry));
+    controller2
+        .start_run(fx2.source_id, RunTrigger::Manual)
+        .expect("run starts");
+    for _ in 0..100 {
+        if fx2.source.download_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(controller2.stop_all().await, 1, "one run drained");
+    assert!(!controller2.registry().is_running(fx2.source_id));
+    let err = controller2
+        .start_run(fx2.source_id, RunTrigger::Manual)
+        .expect_err("stopped controller must reject starts");
+    assert!(
+        err.to_string().contains("stopped"),
+        "unexpected error: {err}"
+    );
+}
+
+/// F10d regression: the configured `max_total_text_bytes` cap on accumulated
+/// extracted TXT/MD text must actually be enforced (it was defined but never
+/// applied). Four 64 KiB TXT files reach the 256 KiB total cap exactly, so
+/// the category line in the FIFTH file is beyond the cap: the template stays
+/// incomplete and the post is not imported — while all five original files
+/// are still uploaded and preserved (extraction never replaces originals).
+#[tokio::test]
+async fn extracted_text_total_cap_is_enforced() {
+    const KIB: usize = 1024;
+    let filler = "x".repeat(64 * KIB);
+    let mut post = message(1, "Название: Capped post");
+    for i in 0..5 {
+        post.attachments.push(SourceAttachment {
+            file_name: Some(format!("part{i}.txt")),
+            mime_type: Some("text/plain".to_string()),
+            size_bytes: Some(filler.len() as u64),
+            kind: "document".to_string(),
+        });
+    }
+    let fx = Fixture::new(vec![post]).await;
+    {
+        let mut downloads = fx.source.downloads.lock().unwrap();
+        for i in 0..4 {
+            downloads.insert((1, i), filler.clone().into_bytes());
+        }
+        // The category line sits in the fifth file — past the 256 KiB cap.
+        let mut fifth = filler.clone().into_bytes();
+        fifth.extend_from_slice("Категория: ChatGPT\n".as_bytes());
+        downloads.insert((1, 4), fifth);
+    }
+
+    let summary = fx.run().await;
+    assert_eq!(
+        summary.counters.imported, 0,
+        "text past the total cap must not reach the parser: {summary:?}"
+    );
+    assert_eq!(fx.material_count().await, 0);
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Skipped);
+    assert!(
+        item.error.contains("incomplete_metadata"),
+        "template stayed incomplete: {}",
+        item.error
+    );
+    assert_eq!(
+        fx.uploader.calls.load(Ordering::SeqCst),
+        5,
+        "all five original TXT files are still uploaded and preserved"
+    );
 }

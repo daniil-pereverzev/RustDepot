@@ -60,6 +60,11 @@ pub struct SourceMessage {
     pub grouped_id: Option<i64>,
     /// Forum topic id this message belongs to (None = no topic / general).
     pub topic_id: Option<i64>,
+    /// Whether the source marks this message as protected content
+    /// (Telegram `noforwards`: the chat restricts saving/forwarding).
+    /// Protected messages must never be re-uploaded or redistributed
+    /// through the catalog; the pipeline skips them with a recorded reason.
+    pub protected: bool,
 }
 
 /// A chat/channel/forum the user account can access.

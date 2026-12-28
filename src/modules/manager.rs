@@ -116,6 +116,9 @@ impl ModuleManager {
 
     /// Enable a module: persist the desired state, then start it.
     ///
+    /// The flag write and the lifecycle transition happen under ONE hold of
+    /// the per-module lock, so a concurrent enable/disable can never leave
+    /// the persisted flag diverging from the actual module state.
     /// Starting an already-active module is a no-op (no duplicate tasks).
     /// A start failure is returned to the caller AND recorded; the persisted
     /// flag stays enabled so a restart retries (the admin sees `Failed`).
@@ -123,22 +126,31 @@ impl ModuleManager {
         let module = self
             .get(id)
             .ok_or_else(|| AppError::not_found(format!("module {id}")))?;
-        services::settings::set_module_enabled(&self.pool, id, true).await?;
-        self.start_module(module, ctx).await
+        let module_id = module.descriptor().id;
+        let lock = self.lifecycle_lock(module_id);
+        let _guard = lock.lock().await;
+        services::settings::set_module_enabled(&self.pool, module_id, true).await?;
+        self.start_locked(module, ctx).await
     }
 
-    /// Disable a module: persist the desired state, then stop it.
+    /// Disable a module: persist the desired state, then stop it — both
+    /// under one hold of the per-module lock (see [`Self::enable`]).
     /// Settings and progress are kept; only runtime resources are released.
     pub async fn disable(&self, id: &str) -> Result<()> {
         let module = self
             .get(id)
             .ok_or_else(|| AppError::not_found(format!("module {id}")))?;
-        services::settings::set_module_enabled(&self.pool, id, false).await?;
-        self.stop_module(module).await
+        let module_id = module.descriptor().id;
+        let lock = self.lifecycle_lock(module_id);
+        let _guard = lock.lock().await;
+        services::settings::set_module_enabled(&self.pool, module_id, false).await?;
+        self.stop_locked(module).await
     }
 
     /// Start every module whose persisted flag is enabled. Errors are
     /// isolated: one failing module never blocks the others or the bot.
+    /// The flag is re-checked INSIDE the per-module lock so a concurrent
+    /// disable cannot be overtaken by an autostart.
     pub async fn start_all(&self, ctx: &ModuleContext) {
         let modules: Vec<Arc<dyn Module>> = self
             .modules
@@ -147,10 +159,12 @@ impl ModuleManager {
             .clone();
         for module in modules {
             let id = module.descriptor().id;
+            let lock = self.lifecycle_lock(id);
+            let _guard = lock.lock().await;
             if !self.is_enabled(id).await {
                 continue;
             }
-            if let Err(err) = self.start_module(module, ctx).await {
+            if let Err(err) = self.start_locked(module, ctx).await {
                 tracing::error!(module = id, %err, "module autostart failed; continuing");
             }
         }
@@ -165,16 +179,18 @@ impl ModuleManager {
             .unwrap_or_else(|err| err.into_inner())
             .clone();
         for module in modules {
-            if let Err(err) = self.stop_module(module).await {
-                tracing::error!(module = %err, "module stop failed during shutdown");
+            let id = module.descriptor().id;
+            let lock = self.lifecycle_lock(id);
+            let _guard = lock.lock().await;
+            if let Err(err) = self.stop_locked(module).await {
+                tracing::error!(module = id, %err, "module stop failed during shutdown");
             }
         }
     }
 
-    async fn start_module(&self, module: Arc<dyn Module>, ctx: &ModuleContext) -> Result<()> {
+    /// Start one module. The caller MUST hold the per-module lifecycle lock.
+    async fn start_locked(&self, module: Arc<dyn Module>, ctx: &ModuleContext) -> Result<()> {
         let id = module.descriptor().id;
-        let lock = self.lifecycle_lock(id);
-        let _guard = lock.lock().await;
         if module.state().is_active() {
             // Already running: never start twice (no duplicate tasks/clients).
             return Ok(());
@@ -184,10 +200,9 @@ impl ModuleManager {
         self.finish_lifecycle(id, outcome, "start")
     }
 
-    async fn stop_module(&self, module: Arc<dyn Module>) -> Result<()> {
+    /// Stop one module. The caller MUST hold the per-module lifecycle lock.
+    async fn stop_locked(&self, module: Arc<dyn Module>) -> Result<()> {
         let id = module.descriptor().id;
-        let lock = self.lifecycle_lock(id);
-        let _guard = lock.lock().await;
         if module.state() == ModuleState::Disabled {
             return Ok(());
         }
@@ -271,6 +286,8 @@ mod tests {
         stops: AtomicUsize,
         fail_start: AtomicBool,
         panic_start: AtomicBool,
+        /// Test hook: start blocks on this notify after entering Starting.
+        block_start: Mutex<Option<Arc<tokio::sync::Notify>>>,
         error: Mutex<Option<String>>,
     }
 
@@ -283,6 +300,7 @@ mod tests {
                 stops: AtomicUsize::new(0),
                 fail_start: AtomicBool::new(false),
                 panic_start: AtomicBool::new(false),
+                block_start: Mutex::new(None),
                 error: Mutex::new(None),
             }
         }
@@ -314,6 +332,10 @@ mod tests {
             Box::pin(async move {
                 self.set_state(ModuleState::Starting);
                 self.starts.fetch_add(1, Ordering::SeqCst);
+                let block = self.block_start.lock().unwrap().clone();
+                if let Some(notify) = block {
+                    notify.notified().await;
+                }
                 if self.panic_start.load(Ordering::SeqCst) {
                     panic!("boom");
                 }
@@ -551,5 +573,55 @@ mod tests {
             serde_json::from_str::<ModuleState>("\"idle\"").unwrap(),
             ModuleState::Idle
         );
+    }
+
+    /// F5 regression: the persisted enablement flag and the actual lifecycle
+    /// transition must change atomically under the per-module lock. While an
+    /// enable holds the lock inside a blocked start, a concurrent disable
+    /// must not be able to flip the persisted flag (the old code wrote the
+    /// flag before taking the lock, so the flag could say "disabled" while
+    /// the module was starting — and the reverse interleaving could leave
+    /// the flag enabled with the module stopped).
+    #[tokio::test]
+    async fn concurrent_enable_disable_keeps_flag_and_state_consistent() {
+        let (_dir, pool, config) = setup().await;
+        let manager = Arc::new(ModuleManager::new(pool.clone()));
+        let module = Arc::new(TestModule::new("test"));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        *module.block_start.lock().unwrap() = Some(notify.clone());
+        manager.register(module.clone());
+
+        // Enable: writes the flag and starts the module under one lock hold;
+        // start blocks until the test releases it.
+        let m1 = manager.clone();
+        let ctx1 = ctx(&pool, &config);
+        let enable = tokio::spawn(async move { m1.enable("test", &ctx1).await });
+        for _ in 0..100 {
+            if module.state() == ModuleState::Starting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(module.state(), ModuleState::Starting);
+
+        // Disable runs concurrently: it must block on the lock BEFORE
+        // touching the persisted flag.
+        let m2 = manager.clone();
+        let disable = tokio::spawn(async move { m2.disable("test").await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            manager.is_enabled("test").await,
+            "persisted flag must not diverge while the lifecycle lock is held"
+        );
+
+        // Release the start; both operations complete in lock order and the
+        // final flag agrees with the final state.
+        notify.notify_one();
+        enable.await.unwrap().unwrap();
+        disable.await.unwrap().unwrap();
+        assert!(!manager.is_enabled("test").await);
+        assert_eq!(module.state(), ModuleState::Disabled);
+        assert_eq!(module.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(module.stops.load(Ordering::SeqCst), 1);
     }
 }

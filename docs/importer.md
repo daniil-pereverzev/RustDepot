@@ -104,17 +104,23 @@ Authorization happens **only in the terminal**, never in bot chat:
 ```sh
 # on the server, with TELEGRAM_API_ID / TELEGRAM_API_HASH set:
 rustdepot import-auth            # phone → code → (2FA password if enabled)
-rustdepot import-auth --logout   # delete the session file
+rustdepot import-auth --logout   # revoke the session server-side, then delete the file
 ```
 
 - Get `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` from <https://my.telegram.org>.
 - Use a **dedicated Telegram account** for the importer (recommended).
 - The login code and 2FA password are typed into the terminal; the password
   input has echo disabled, is used once, and is **never stored**.
+- `--logout` first asks Telegram to revoke the authorization
+  (`auth.logOut`, best effort — a network failure only warns), then removes
+  the local session file. Stop the bot/module before logging out so no
+  running client recreates the session.
 - The session file lives at `DATA_DIR/importer/telegram.session`
-  (JSON, atomic tmp+rename writes, mode 0600 on Unix). It is gitignored
-  (`*.session`, `*.session.*`), never logged, and never included in release
-  archives. Treat it like a password: it grants full access to the account.
+  (JSON, atomic tmp+rename writes with a unique tmp name per flush, so
+  concurrent grammers mutations can never corrupt it; mode 0600 on Unix). It
+  is gitignored (`*.session`, `*.session.*`), never logged, and never
+  included in release archives. Treat it like a password: it grants full
+  access to the account.
 - If Telegram revokes the session, the module reports `failed` with a clear
   error; run `import-auth` again and re-enable the module.
 - Empty or absent optional env vars mean "not configured" and never prevent
@@ -175,7 +181,9 @@ treated as untrusted data throughout.
 ## Attachments
 
 - TXT/MD: text extracted in memory (capped) for the **template parser
-  only**; invalid UTF-8 rejected.
+  only**; invalid UTF-8 rejected. The **original file is preserved
+  unchanged** — it is re-uploaded to the storage chat and attached to the
+  material like any other file (the extraction never replaces the original).
 - ZIP: inspected **without extraction** — Zip Slip paths, backslash/drive
   paths, symlinks and special entries, nested ZIPs, entry-count/size and
   compression-ratio bombs are rejected with a machine-readable reason.
@@ -197,6 +205,14 @@ treated as untrusted data throughout.
   imported as **one** material with all members' files; other members are
   marked `album_merged`. End-of-history comes from the source's explicit
   `has_more` flag, never from the number of topic-matching messages.
+- **Album integrity** (migration 0006 persists `grouped_id` on every item
+  row): the admin retry of an album member resets the **whole album**, never
+  a single member; retrying a member of an already-imported album is
+  refused. The pipeline additionally guards every group: if any album member
+  already produced a material, the group is never processed into a second
+  one — a lone reprocessed member (partial/legacy reset, or a late member
+  arriving after the high-water mark) is marked `album_merged` instead of
+  creating a duplicate material from a subset of the album (tested).
 - Each group commits atomically: draft + item rows + high-water mark in one
   transaction. A crash before the commit repeats the group; a crash after it
   never repeats completed work.
@@ -207,12 +223,27 @@ treated as untrusted data throughout.
   the storage chat (tested). The remaining orphan window is the single
   upload HTTP call itself: a crash after Telegram accepted the upload but
   before the record commit can leave one unreferenced storage message.
+- Migration 0005 backfills legacy attachment rows (written before
+  per-message keys existed) with distinct synthetic negative message ids
+  before creating the composite UNIQUE index, so it applies cleanly on a
+  populated 0004 database — an item with two attachments previously
+  collided on the default key and blocked startup (tested with a real
+  populated 0004 database). 0005 was corrected **before** the v0.4.0
+  release; a database that already applied the earlier 0005 revision (only
+  possible with an empty `import_item_files`, since the old revision failed
+  on populated ones) must delete its `0005` row from `_sqlx_migrations`
+  before starting the fixed build (sqlx checksum validation).
 - The high-water mark advances past everything scanned in a batch,
   including non-matching messages, so a dormant topic's history is not
   re-scanned every run. Safety: the advance happens only when no fetched
   message is still unregistered in the album buffer, and a group that
   fails **before** its rows were registered aborts the whole run (a later
   group's unconditional progress write could otherwise skip it permanently).
+- **Protected content is never redistributed**: messages the source marks
+  `noforwards` (the chat restricts saving/forwarding) are skipped with the
+  recorded reason `protected_content` before any download or upload
+  happens — the whole group is skipped, nothing enters the catalog
+  (tested). Restrictions are never bypassed.
 - On restart, the fetch window resumes at the oldest unprocessed message
   (`pending` or `failed` with attempts left, max 3 attempts), so interrupted
   imports continue without losing progress. Runs left `running` by a crash
@@ -222,10 +253,26 @@ treated as untrusted data throughout.
   source content changed is flagged `source_edited` and the material —
   including manual admin edits — is left untouched (tested). The content
   hash covers every album member's text, not only the caption's.
-- FloodWait is honored with bounded, cancel-aware backoff; access loss and
-  session revocation fail the run with a recorded reason. Topic existence
-  is verified at run start (`GetForumTopicsById`), so a deleted topic fails
-  loudly instead of importing nothing forever.
+- FloodWait is honored in full: the requested wait elapses in cancel-aware
+  slices before the retry (an early retry inside the flood window is never
+  attempted); access loss and session revocation fail the run with a
+  recorded reason. Topic existence is verified at run start
+  (`GetForumTopicsById`), so a deleted topic fails loudly instead of
+  importing nothing forever.
+- **Temporary AI unavailability is not a content verdict**: missing owner
+  consent, a disabled/unconfigured provider, an exhausted daily budget or
+  request cap, and provider errors defer the group — its rows stay
+  `pending`, the run pauses with a recorded reason (`Cancelled` status) and
+  the high-water mark does not advance past it, so the next run retries
+  automatically once the cause is fixed (tested). Only content properties
+  (invalid AI output after retries, incomplete metadata) fail or skip an
+  item terminally.
+- **AI budget accounting is atomic**: a request is reserved with one
+  conditional `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE` (request cap
+  and estimated cost checked in the same statement), so concurrent runs
+  cannot overspend the daily cap; actual token usage is added afterwards and
+  the stored cost is recomputed from the accumulated totals (tested with
+  concurrent reservers).
 
 ## Schedules
 
@@ -239,7 +286,12 @@ termination) and all in-flight runs (grace period, then abort + awaited
 termination); a stopping run keeps its registry entry until its task has
 fully exited, so a concurrent start can never overlap with a dying run, and
 concurrent stops wait for each other instead of reopening the source
-(tested). Re-enabling starts exactly one new scheduler (tested).
+(tests). Termination is owned by a dedicated reaper task holding the run
+handle: dropping a stop request mid-wait cannot detach a run task, a
+force-aborted run is marked `failed` with the interrupt reason (no stale
+`running` rows), and a stopped controller never accepts new runs — the
+module start builds a fresh one (tested). Re-enabling starts exactly one
+new scheduler (tested).
 
 ## Admin UI
 
@@ -258,7 +310,10 @@ Owner-only throughout (entry-point action list, handler check, service
 - **Retry**: a ↻ button on failed/skipped items (and on imported items
   whose material was deleted) resets the item to pending with a fresh
   attempt budget; items linked to a live material are never reset —
-  delete the material first if a re-import is intended;
+  delete the material first if a re-import is intended. For album members
+  the retry is **album-scoped**: the whole album resets together, and
+  retrying a member of an imported album is refused (see album integrity
+  above);
 - **AI provider**: enable, model, budget, request cap, today's usage;
 - **Field aliases**: view/edit/reset the template alias map;
 - **Statistics**: source/run/item counters and AI usage.
@@ -304,9 +359,12 @@ boundaries, sparse topic filters, cancellation, archive attacks, AI
 consent/invalid-JSON/no-call guarantees, upload reuse after a mid-group
 failure, scheduling, overlap protection, stop/start races, concurrent
 stops, panic isolation, owner-only authorization, the admin retry flow,
-secret redaction, and the full existing suite with
-`--no-default-features`. All five CI feature combinations compile and
-test clean; `cargo deny` passes.
+secret redaction, TXT/MD original preservation, protected-content skips,
+album-integrity guards (member retry, partial reset, late members),
+atomic AI budget reservation, full FloodWait waits, concurrent session
+flushes, populated-database migrations, egg schema conformance, and the
+full existing suite with `--no-default-features`. All five CI feature
+combinations compile and test clean; `cargo deny` passes.
 
 **Manual checks still required** (not claimed as done):
 

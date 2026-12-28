@@ -51,7 +51,8 @@ use crate::services::materials::{DraftFile, MaterialDraft};
 pub const MAX_ITEM_ATTEMPTS: i64 = 3;
 /// Messages fetched per batch.
 pub const FETCH_BATCH: usize = 50;
-/// FloodWait sleep cap per wait; longer waits are retried in slices.
+/// Maximum length of one FloodWait sleep slice; the FULL requested wait is
+/// slept in cancel-aware slices of at most this length before retrying.
 pub const MAX_FLOOD_SLEEP: Duration = Duration::from_secs(60);
 /// Maximum FloodWait retries per single source call.
 pub const MAX_FLOOD_RETRIES: u32 = 5;
@@ -383,6 +384,21 @@ impl Pipeline {
                         }
                     }
                     GroupOutcome::AlreadyDone => {}
+                    GroupOutcome::Deferred(reason) => {
+                        // Parsing is impossible right now for a reason that is
+                        // not a property of the message content (AI consent,
+                        // configuration, daily budget). The group's rows stay
+                        // pending and the high-water mark does not advance
+                        // past them, so the next run retries automatically
+                        // (the daily budget resets, or the admin fixes the
+                        // configuration). Pause the run instead of terminally
+                        // skipping publications.
+                        return RunResult {
+                            status: RunStatus::Cancelled,
+                            counters,
+                            error: format!("paused: {reason}; items left pending for the next run"),
+                        };
+                    }
                     GroupOutcome::Cancelled => return RunResult::cancelled(counters),
                 }
             }
@@ -471,6 +487,67 @@ impl Pipeline {
             None => return GroupOutcome::Failed { registered: false },
         };
 
+        // Album integrity guard: when any member of this album already
+        // produced a material, this group must never be processed into a
+        // second one — even when only a subset of the members was reset for
+        // a retry (a lone member reprocessed on its own would create a
+        // duplicate material from a subset of the album) or when a late
+        // member of an already-imported album arrives after the high-water
+        // mark. material_id stays set when a row is reset manually, so it is
+        // checked as well. Runs after registration so freshly seen members
+        // are covered too.
+        if let Some(grouped_id) = primary.grouped_id {
+            let mut conn = match self.pool.acquire().await {
+                Ok(conn) => conn,
+                Err(_) => return GroupOutcome::Failed { registered: true },
+            };
+            match ItemRepo::list_album_members(&mut conn, ctx.source.id, grouped_id).await {
+                Ok(members) => {
+                    if members
+                        .iter()
+                        .any(|m| m.status() == ItemStatus::Imported || m.material_id.is_some())
+                    {
+                        // The album already produced its material. Any member
+                        // still pending (reset subset or late arrival) is
+                        // terminally merged into that material — mark it so
+                        // every later run does not re-fetch and re-hit this
+                        // guard forever.
+                        for member in members.iter().filter(|m| m.status() == ItemStatus::Pending) {
+                            if let Err(err) = ItemRepo::set_skipped(
+                                &mut conn,
+                                member.id,
+                                "album_merged",
+                                &member.content_sha256,
+                            )
+                            .await
+                            {
+                                tracing::warn!(%err, item_id = member.id, "failed to mark album member merged");
+                            }
+                        }
+                        return GroupOutcome::AlreadyDone;
+                    }
+                }
+                Err(_) => return GroupOutcome::Failed { registered: true },
+            }
+        }
+
+        // Protected content (the source marks the message noforwards: the
+        // chat restricts saving/forwarding) must never be re-uploaded or
+        // redistributed through the catalog. Skip the whole group before any
+        // download or upload happens; the reason stays visible for the admin.
+        if group.iter().any(|m| m.protected) {
+            return self
+                .skip_group(
+                    ctx,
+                    &group,
+                    &rows,
+                    max_id,
+                    &content_hash,
+                    "protected_content",
+                )
+                .await;
+        }
+
         // ---- attachments: download, inspect, upload (network, outside tx) ----
         // Previous file records (left by a crashed or failed attempt) are
         // loaded once; when the group content is provably unchanged, already
@@ -482,6 +559,7 @@ impl Pipeline {
             .is_some_and(|item| item.content_sha256 == content_hash);
         let mut draft_files: Vec<DraftFile> = Vec::new();
         let mut extracted_texts: Vec<String> = Vec::new();
+        let mut extracted_total_bytes: usize = 0;
         let mut attachment_count = 0usize;
         for message in &group {
             for (index, meta) in message.attachments.iter().enumerate() {
@@ -583,15 +661,28 @@ impl Pipeline {
                 };
                 let processed = inspect_attachment(meta, &bytes, ctx.limits);
                 let size_bytes = processed.size_bytes;
+                // TXT/MD text feeds the deterministic template parser only,
+                // capped by the TOTAL extraction budget (a group of many text
+                // files must not grow the parser input without bound).
+                if let AttachmentVerdict::AcceptText(text) = &processed.verdict {
+                    push_extracted_text(
+                        &mut extracted_texts,
+                        &mut extracted_total_bytes,
+                        text,
+                        ctx.limits.max_total_text_bytes,
+                    );
+                }
                 let mut file_id: Option<String> = None;
                 let mut file_unique_id: Option<String> = None;
                 match &processed.verdict {
-                    AttachmentVerdict::AcceptText(text) => {
-                        if !text.is_empty() {
-                            extracted_texts.push(text.clone());
-                        }
-                    }
-                    AttachmentVerdict::AcceptBinary | AttachmentVerdict::AcceptZip => {
+                    AttachmentVerdict::Reject(_) => {}
+                    // Every accepted attachment — TXT/MD included — is
+                    // re-uploaded with its ORIGINAL bytes unchanged and added
+                    // to the material's files; the text extraction above only
+                    // feeds the template parser and never alters the file.
+                    AttachmentVerdict::AcceptText(_)
+                    | AttachmentVerdict::AcceptBinary
+                    | AttachmentVerdict::AcceptZip => {
                         let uploaded = match self
                             .uploader
                             .upload(ctx.storage_chat, meta, &bytes, ctx.cancel)
@@ -625,7 +716,6 @@ impl Pipeline {
                             kind: meta.kind.clone(),
                         });
                     }
-                    AttachmentVerdict::Reject(_) => {}
                 }
                 let record = FileRecord {
                     source_message_id: message.id,
@@ -662,11 +752,7 @@ impl Pipeline {
         // ---- parsing ----
         let meta = match self.parse_group(ctx, primary, &extracted_texts).await {
             ParseOutcome::Meta(meta) => meta,
-            ParseOutcome::Unavailable(reason) => {
-                return self
-                    .skip_group(ctx, &group, &rows, max_id, &content_hash, &reason)
-                    .await;
-            }
+            ParseOutcome::Defer(reason) => return GroupOutcome::Deferred(reason),
             ParseOutcome::Failed(err) => {
                 return self
                     .fail_group(ctx, &group, &rows, max_id, &content_hash, &err)
@@ -820,5 +906,9 @@ pub(crate) enum GroupOutcome {
         registered: bool,
     },
     AlreadyDone,
+    /// Parsing is impossible right now for a non-content reason (AI consent,
+    /// configuration, daily budget). Rows stay pending; the run pauses and
+    /// the next run retries the group automatically.
+    Deferred(String),
     Cancelled,
 }

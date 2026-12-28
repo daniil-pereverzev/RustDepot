@@ -65,8 +65,11 @@ Egg installation and startup have been verified on a live `x86_64` Pterodactyl s
 | `DATA_DIR` | `./data` | Bot; guarded by scripts | Persistent location of `rustdepot.db` and other bot data. Relative paths resolve from the application working directory (`/home/container` in the egg). |
 | `RUST_LOG` | `info` | Bot | Log filter passed to the Rust tracing subscriber. |
 | `DEFAULT_LOCALE` | `en` | Bot | Default locale: `en`, `uk`, or `ru`. |
+| `TELEGRAM_API_ID` | empty, optional | Importer module (MTProto) | my.telegram.org app id for the importer's dedicated Telegram account. Empty = MTProto import disabled; the bot works without it. |
+| `TELEGRAM_API_HASH` | empty, optional | Importer module (MTProto) | my.telegram.org app hash paired with `TELEGRAM_API_ID` (secret). Empty = MTProto import disabled. |
+| `MISTRAL_API_KEY` | empty, optional | Importer AI parser | Mistral API key for the optional AI parser (secret). Empty = AI parsing disabled. |
 
-`GITHUB_REPOSITORY`, `AUTO_UPDATE`, and `APP_VERSION` are deployment-script settings only; the bot itself does not read them.
+`GITHUB_REPOSITORY`, `AUTO_UPDATE`, and `APP_VERSION` are deployment-script settings only; the bot itself does not read them. The three importer variables are optional: the egg declares them with empty defaults and `nullable|...` rules so a server without the importer imports and starts cleanly.
 
 ### Exact version semantics
 
@@ -133,6 +136,15 @@ official eggs in `pterodactyl/game-eggs` and `pelican-eggs/eggs`:
   "Starting" indefinitely. The startup script therefore prints `RUSTDEPOT_READY`
   immediately before `exec ./rustdepot`, and `config.startup` is the JSON string
   `{"done": "RUSTDEPOT_READY", "strip_ansi": true}`.
+- **Variable objects carry exactly the `egg_variables` columns.** The panel importer
+  force-creates each variable with the JSON keys verbatim as table columns, so any
+  extra key breaks the import. The keys are `name`, `description`, `env_variable`,
+  `default_value`, `user_viewable`, `user_editable`, `rules`, `field_type` — there is
+  **no `required` key** (that column was dropped from the panel schema in 2017);
+  optionality is expressed with `nullable` in `rules`. `user_viewable`/
+  `user_editable` must be explicit booleans: the model defaults missing attributes
+  to 0, which would hide the variable in the panel UI. `tests/egg_schema.rs` pins
+  this key set.
 
 ## Running without the RustDepot egg
 

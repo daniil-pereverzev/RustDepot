@@ -195,7 +195,7 @@ async fn items_deduplicate_and_track_status() {
         .expect("source");
 
     let (item, created) =
-        ItemRepo::get_or_create_pending(&mut conn, source.id, 42, 1_700_000_000, "sha1")
+        ItemRepo::get_or_create_pending(&mut conn, source.id, 42, 1_700_000_000, "sha1", None)
             .await
             .expect("first insert");
     assert!(created);
@@ -203,7 +203,7 @@ async fn items_deduplicate_and_track_status() {
 
     // Re-import of the same message is idempotent at the storage level.
     let (again, created) =
-        ItemRepo::get_or_create_pending(&mut conn, source.id, 42, 1_700_000_000, "sha1")
+        ItemRepo::get_or_create_pending(&mut conn, source.id, 42, 1_700_000_000, "sha1", None)
             .await
             .expect("second insert");
     assert!(!created);
@@ -230,7 +230,7 @@ async fn items_deduplicate_and_track_status() {
 
     // Unprocessed window: imported items do not hold the window back.
     let (pending, _) =
-        ItemRepo::get_or_create_pending(&mut conn, source.id, 43, 1_700_000_001, "sha2")
+        ItemRepo::get_or_create_pending(&mut conn, source.id, 43, 1_700_000_001, "sha2", None)
             .await
             .expect("pending");
     let min = ItemRepo::min_unprocessed_message_id(&mut conn, source.id, 3)
@@ -281,7 +281,7 @@ async fn item_files_record_safety_verdicts() {
     let source = SourceRepo::create(&mut conn, new_source(-100700, None))
         .await
         .expect("source");
-    let (item, _) = ItemRepo::get_or_create_pending(&mut conn, source.id, 1, 0, "sha")
+    let (item, _) = ItemRepo::get_or_create_pending(&mut conn, source.id, 1, 0, "sha", None)
         .await
         .expect("item");
 
@@ -405,20 +405,35 @@ async fn ai_usage_accumulates_per_utc_day() {
             .expect("empty")
             .is_none()
     );
-    UsageRepo::add(&mut conn, &day, 1, 100, 50, 3)
+    // Reserve two request slots, then record their token usage.
+    assert_eq!(
+        UsageRepo::reserve_request(&mut conn, &day, 200, 10, 30, 100)
+            .await
+            .expect("reserve 1"),
+        1
+    );
+    UsageRepo::record_tokens(&mut conn, &day, 100, 50, 10, 30)
         .await
-        .expect("add 1");
-    UsageRepo::add(&mut conn, &day, 2, 200, 80, 5)
+        .expect("record 1");
+    assert_eq!(
+        UsageRepo::reserve_request(&mut conn, &day, 200, 10, 30, 100)
+            .await
+            .expect("reserve 2"),
+        1
+    );
+    UsageRepo::record_tokens(&mut conn, &day, 200, 80, 10, 30)
         .await
-        .expect("add 2");
+        .expect("record 2");
     let usage = UsageRepo::get_day(&mut conn, &day)
         .await
         .expect("get")
         .expect("row");
-    assert_eq!(usage.requests, 3);
+    assert_eq!(usage.requests, 2);
     assert_eq!(usage.prompt_tokens, 300);
     assert_eq!(usage.completion_tokens, 130);
-    assert_eq!(usage.cost_cents, 8);
+    // Cost is derived from the accumulated totals: (300*10 + 130*30)/1e6
+    // cents truncates to 0 — small usages must not round up spuriously.
+    assert_eq!(usage.cost_cents, 0);
 
     // Other days are independent.
     assert!(
@@ -426,6 +441,78 @@ async fn ai_usage_accumulates_per_utc_day() {
             .await
             .expect("other day")
             .is_none()
+    );
+}
+
+/// Regression: the request cap is enforced atomically — concurrent
+/// reservers can never push the counter past the cap, and the cost gate
+/// derives from accumulated token totals so many small requests cannot
+/// round their cost down to zero.
+#[tokio::test]
+async fn ai_budget_reserve_is_atomic_and_cost_accurate() {
+    let db = setup().await;
+    let day = rustdepot::domain::importer::day_key(rustdepot::domain::now_unix());
+
+    // Cap of 5 requests: exactly 5 of 10 concurrent reservers succeed.
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let pool = db.pool.clone();
+        let day = day.clone();
+        handles.push(tokio::spawn(async move {
+            let mut conn = pool.acquire().await.expect("conn");
+            UsageRepo::reserve_request(&mut conn, &day, 5, 10, 30, 100_000)
+                .await
+                .expect("reserve")
+        }));
+    }
+    let mut granted = 0;
+    for h in handles {
+        granted += h.await.expect("join");
+    }
+    assert_eq!(granted, 5, "exactly the cap may be reserved");
+
+    let mut conn = db.conn().await;
+    let usage = UsageRepo::get_day(&mut conn, &day)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(usage.requests, 5);
+    // The 6th reserve is refused.
+    assert_eq!(
+        UsageRepo::reserve_request(&mut conn, &day, 5, 10, 30, 100_000)
+            .await
+            .expect("reserve 6"),
+        0
+    );
+
+    // Cost accuracy: 200 requests of 50_000 input tokens at 10 cents/MTok
+    // cost 0.5 cents each = 100 cents total. Per-request integer rounding
+    // would record 0; the totals-derived gate must see the real cost.
+    let day2 = "1999-12-31";
+    for _ in 0..200 {
+        assert_eq!(
+            UsageRepo::reserve_request(&mut conn, day2, 1_000, 10, 30, 100)
+                .await
+                .expect("reserve"),
+            1
+        );
+        UsageRepo::record_tokens(&mut conn, day2, 50_000, 0, 10, 30)
+            .await
+            .expect("record");
+    }
+    let usage2 = UsageRepo::get_day(&mut conn, day2)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(usage2.requests, 200);
+    assert_eq!(usage2.cost_cents, 100, "totals-derived cost is accurate");
+    // The budget gate now refuses further requests (100 cents >= 100 budget).
+    assert_eq!(
+        UsageRepo::reserve_request(&mut conn, day2, 1_000, 10, 30, 100)
+            .await
+            .expect("reserve over budget"),
+        0,
+        "budget exhausted on totals-derived cost"
     );
 }
 
@@ -446,7 +533,7 @@ async fn retry_item_resets_attempts_and_guards_live_materials() {
     let source = SourceRepo::create(&mut conn, new_source(-100800, None))
         .await
         .expect("source");
-    let (item, _) = ItemRepo::get_or_create_pending(&mut conn, source.id, 1, 0, "sha")
+    let (item, _) = ItemRepo::get_or_create_pending(&mut conn, source.id, 1, 0, "sha", None)
         .await
         .expect("item");
     for _ in 0..3 {
@@ -500,4 +587,279 @@ async fn retry_item_resets_attempts_and_guards_live_materials() {
             .status(),
         ItemStatus::Pending
     );
+}
+
+/// F8 regression: migration 0005 must apply on a POPULATED 0004 database.
+/// Two legacy attachment rows of one item both received the column defaults
+/// (source_message_id = 0, attachment_index = 0) from ALTER TABLE, so the
+/// composite UNIQUE index creation collided and startup failed. The backfill
+/// must give every legacy row a distinct synthetic key before the index is
+/// created, and real per-message keys must keep working afterwards.
+#[tokio::test]
+async fn migration_0005_survives_populated_0004_database() {
+    // Build a 0004-era database: apply only migrations 0001..0004 through a
+    // runtime migrator, seed, then write legacy importer data with raw SQL
+    // (the current repositories already expect the newer columns).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old_dir = dir.path().join("old_migrations");
+    std::fs::create_dir_all(&old_dir).expect("old dir");
+    for name in [
+        "0001_init.sql",
+        "0002_category_banners.sql",
+        "0003_category_icon_preference.sql",
+        "0004_importer.sql",
+    ] {
+        std::fs::copy(
+            format!("{}/migrations/{name}", env!("CARGO_MANIFEST_DIR")),
+            old_dir.join(name),
+        )
+        .expect("copy migration");
+    }
+    let pool = rustdepot::database::connect_path(&dir.path().join("populated.db"))
+        .await
+        .expect("pool");
+    sqlx::migrate::Migrator::new(old_dir.clone())
+        .await
+        .expect("old migrator")
+        .run(&pool)
+        .await
+        .expect("apply 0001..0004");
+
+    let config = rustdepot::config::Config {
+        bot_token: "123456:test-token".to_string(),
+        owner_id: OWNER_ID,
+        data_dir: dir.path().to_path_buf(),
+        default_locale: "en".to_string(),
+        telegram_api_id: None,
+        telegram_api_hash: None,
+        mistral_api_key: None,
+    };
+    rustdepot::database::seed(&pool, &config)
+        .await
+        .expect("seed");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    sqlx::query(
+        "INSERT INTO import_sources \
+         (kind, chat_id, chat_title, created_at, updated_at) \
+         VALUES ('telegram', -100900, 'Legacy', 1_700_000_000, 1_700_000_000)",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("legacy source");
+    sqlx::query(
+        "INSERT INTO import_items \
+         (source_id, source_message_id, message_date, content_sha256, status, created_at) \
+         VALUES (1, 42, 1_700_000_000, 'sha', 'failed', 1_700_000_000)",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("legacy item");
+    // The defect trigger: ONE item with TWO attachments written by the
+    // pre-0005 build (no per-message key columns existed yet).
+    for (name, sha) in [("a.zip", "sha-a"), ("b.txt", "sha-b")] {
+        sqlx::query(
+            "INSERT INTO import_item_files \
+             (item_id, file_name, mime_type, size_bytes, sha256, kind, safety, created_at) \
+             VALUES (1, ?1, 'application/octet-stream', 10, ?2, 'document', 'ok', 1_700_000_000)",
+        )
+        .bind(name)
+        .bind(sha)
+        .execute(&mut *conn)
+        .await
+        .expect("legacy file row");
+    }
+    drop(conn);
+
+    // Upgrade to the current schema. Without the backfill this fails at
+    // CREATE UNIQUE INDEX with "UNIQUE constraint failed".
+    rustdepot::database::migrate(&pool)
+        .await
+        .expect("0005+0006 must apply on a populated 0004 database");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let legacy: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, source_message_id, attachment_index FROM import_item_files ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("legacy rows survive");
+    assert_eq!(legacy.len(), 2, "both legacy attachments are preserved");
+    assert!(
+        legacy.iter().all(|(_, msg_id, _)| *msg_id < 0),
+        "legacy rows got distinct synthetic negative message keys: {legacy:?}"
+    );
+    assert_ne!(
+        legacy[0].1, legacy[1].1,
+        "synthetic keys are distinct so the unique index holds"
+    );
+
+    // Real per-message keys written by the current build must not collide
+    // with the synthetic legacy keys.
+    ItemRepo::upsert_file(
+        &mut conn,
+        1,
+        rustdepot::database::repositories::importer::NewItemFile {
+            source_message_id: 42,
+            attachment_index: 0,
+            file_name: Some("a.zip"),
+            mime_type: Some("application/zip"),
+            size_bytes: Some(10),
+            sha256: "sha-a",
+            kind: "archive",
+            safety: "ok",
+            file_id: Some("bot-file-id"),
+            file_unique_id: Some("uniq"),
+        },
+    )
+    .await
+    .expect("real key coexists with legacy rows");
+    ItemRepo::upsert_file(
+        &mut conn,
+        1,
+        rustdepot::database::repositories::importer::NewItemFile {
+            source_message_id: 42,
+            attachment_index: 1,
+            file_name: Some("b.txt"),
+            mime_type: Some("text/plain"),
+            size_bytes: Some(10),
+            sha256: "sha-b",
+            kind: "document",
+            safety: "ok",
+            file_id: None,
+            file_unique_id: None,
+        },
+    )
+    .await
+    .expect("second real attachment of the same message");
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM import_item_files")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("count");
+    assert_eq!(total, 4);
+}
+
+/// F7 regression: retrying ONE member of an album whose primary already
+/// produced a material must be refused — resetting a single member would let
+/// the next run reprocess a subset of the album into a duplicate material.
+#[tokio::test]
+async fn retry_item_refuses_album_member_of_imported_album() {
+    let db = setup().await;
+    let mut conn = db.conn().await;
+    let source = SourceRepo::create(&mut conn, new_source(-100901, None))
+        .await
+        .expect("source");
+    let (primary, _) =
+        ItemRepo::get_or_create_pending(&mut conn, source.id, 10, 0, "sha-p", Some(77))
+            .await
+            .expect("primary");
+    let (member, _) =
+        ItemRepo::get_or_create_pending(&mut conn, source.id, 11, 0, "sha-m", Some(77))
+            .await
+            .expect("member");
+    assert_eq!(member.grouped_id, Some(77));
+
+    // The album was imported as one material; the non-primary member was
+    // marked skipped as merged into the primary.
+    let material = rustdepot::database::repositories::materials::MaterialRepo::create(
+        &mut conn,
+        rustdepot::database::repositories::materials::NewMaterial {
+            title: "Album material",
+            description: "created by the album import",
+            version: None,
+            status_id: None,
+        },
+    )
+    .await
+    .expect("material");
+    ItemRepo::set_imported(&mut conn, primary.id, material.id, "sha-p")
+        .await
+        .expect("primary imported");
+    ItemRepo::set_skipped(&mut conn, member.id, "album_merged", "sha-m")
+        .await
+        .expect("member skipped");
+    drop(conn);
+
+    let err = rustdepot::services::importer::retry_item(&db.pool, OWNER_ID, member.id)
+        .await
+        .expect_err("retrying one member of an imported album must be refused");
+    assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
+
+    // Nothing was reset: the album state is untouched.
+    let mut conn = db.conn().await;
+    assert_eq!(
+        ItemRepo::require(&mut conn, member.id)
+            .await
+            .expect("member")
+            .status(),
+        ItemStatus::Skipped
+    );
+    assert_eq!(
+        ItemRepo::require(&mut conn, primary.id)
+            .await
+            .expect("primary")
+            .status(),
+        ItemStatus::Imported
+    );
+}
+
+/// F7 regression: retrying a failed album resets ALL of its members, so the
+/// next run re-fetches and reprocesses the album as one logical post.
+#[tokio::test]
+async fn retry_item_resets_whole_album() {
+    let db = setup().await;
+    let mut conn = db.conn().await;
+    let source = SourceRepo::create(&mut conn, new_source(-100902, None))
+        .await
+        .expect("source");
+    let (first, _) =
+        ItemRepo::get_or_create_pending(&mut conn, source.id, 20, 0, "sha-1", Some(88))
+            .await
+            .expect("first");
+    let (second, _) =
+        ItemRepo::get_or_create_pending(&mut conn, source.id, 21, 0, "sha-2", Some(88))
+            .await
+            .expect("second");
+    ItemRepo::set_failed(&mut conn, first.id, "ai_unavailable", "sha-1")
+        .await
+        .expect("fail first");
+    ItemRepo::set_failed(&mut conn, second.id, "ai_unavailable", "sha-2")
+        .await
+        .expect("fail second");
+    drop(conn);
+
+    // Retry through ONE member id: the whole album goes back to pending.
+    rustdepot::services::importer::retry_item(&db.pool, OWNER_ID, second.id)
+        .await
+        .expect("album retry");
+    let mut conn = db.conn().await;
+    for id in [first.id, second.id] {
+        let item = ItemRepo::require(&mut conn, id).await.expect("item");
+        assert_eq!(item.status(), ItemStatus::Pending, "item {id} reset");
+        assert_eq!(item.attempts, 0);
+    }
+}
+
+/// F7 regression: legacy rows merged into an album before grouped_id was
+/// persisted (error = 'album_merged', grouped_id NULL) cannot be retried
+/// blindly — that would reprocess a lone member into a duplicate material.
+#[tokio::test]
+async fn retry_item_refuses_legacy_album_merged_row() {
+    let db = setup().await;
+    let mut conn = db.conn().await;
+    let source = SourceRepo::create(&mut conn, new_source(-100903, None))
+        .await
+        .expect("source");
+    let (item, _) = ItemRepo::get_or_create_pending(&mut conn, source.id, 30, 0, "sha", None)
+        .await
+        .expect("item");
+    ItemRepo::set_skipped(&mut conn, item.id, "album_merged", "sha")
+        .await
+        .expect("skipped");
+    drop(conn);
+
+    let err = rustdepot::services::importer::retry_item(&db.pool, OWNER_ID, item.id)
+        .await
+        .expect_err("legacy merged row without grouped_id must be refused");
+    assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
 }

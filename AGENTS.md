@@ -128,7 +128,7 @@ src/
       dialogs.rs          free-text / document input routed by dialog state
 assets/banners/           optimized PNGs embedded with `include_bytes!`
 locales/                  en.json, uk.json, ru.json (flat key → text)
-migrations/               SQLx migrations (0001_init.sql, ... 0004_importer.sql)
+migrations/               SQLx migrations (0001_init.sql, ... 0006_importer_album_integrity.sql)
 tests/                    integration tests (temp DBs, mock Telegram API;
                           importer_pipeline.rs, importer_ui.rs feature-gated)
 docs/                     architecture.md, importer.md, modules.md, guides

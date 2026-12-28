@@ -23,14 +23,7 @@ const MAX_ATTEMPTS: u32 = 3;
 pub async fn run(config: &Config, logout: bool) -> Result<()> {
     let path = session_path(&config.data_dir);
     if logout {
-        match std::fs::remove_file(&path) {
-            Ok(()) => println!("Session file removed: {}", path.display()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                println!("No session file at {}", path.display());
-            }
-            Err(err) => return Err(AppError::Internal(format!("cannot remove session: {err}"))),
-        }
-        return Ok(());
+        return run_logout(config, &path).await;
     }
 
     let api_id = config.telegram_api_id.ok_or_else(|| {
@@ -157,6 +150,52 @@ async fn print_account(client: &Client) -> Result<()> {
         user.id().bare_id_unchecked(),
         user.phone().unwrap_or("unknown")
     );
+    Ok(())
+}
+
+/// Log out of the importer's Telegram account and remove the local session.
+///
+/// Semantics: the server-side session is terminated through `auth.logOut`
+/// when the stored credentials still allow it (best effort — a revoked key
+/// or offline host must not prevent the local logout), and the session file
+/// is then deleted. NOTE: stop the bot (or disable the Importer module)
+/// before logging out — a running process holds the session in memory and
+/// would re-persist the file on its next flush.
+async fn run_logout(config: &Config, path: &std::path::Path) -> Result<()> {
+    // sign_out only needs the api id; the auth key lives in the session file.
+    if let Some(api_id) = config.telegram_api_id
+        && path.exists()
+    {
+        let (session, _existed) = FileSession::open(path.to_path_buf())
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let pool = SenderPool::new(session.clone(), api_id);
+        let SenderPool { runner, handle, .. } = pool;
+        let client = Client::new(handle);
+        let runner_handle = tokio::spawn(runner.run());
+        // Best effort: terminate the server-side session so it no longer
+        // appears among the account's active sessions.
+        match client.sign_out().await {
+            Ok(_) => println!("Telegram server-side session terminated (auth.logOut)."),
+            Err(err) => {
+                eprintln!(
+                    "warning: server-side logout failed ({}); removing the local session anyway",
+                    map_invocation_error(err)
+                );
+            }
+        }
+        runner_handle.abort();
+        let _ = session.flush();
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => println!("Session file removed: {}", path.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!("No session file at {}", path.display());
+        }
+        Err(err) => return Err(AppError::Internal(format!("cannot remove session: {err}"))),
+    }
+    println!("Note: stop the bot (or disable the Importer module) before logging out;");
+    println!("a running process would re-persist the session file on its next flush.");
     Ok(())
 }
 

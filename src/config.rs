@@ -19,7 +19,8 @@ pub struct Config {
     /// Instance-default locale (en/uk/ru).
     pub default_locale: String,
     /// MTProto application id for the importer's optional user client
-    /// (TELEGRAM_API_ID). Secret-adjacent: treated as sensitive.
+    /// (TELEGRAM_API_ID). Not a secret on its own (it is paired with the
+    /// secret api hash), so it stays visible in redacted Debug output.
     pub telegram_api_id: Option<i32>,
     /// MTProto application hash (TELEGRAM_API_HASH). Secret.
     pub telegram_api_hash: Option<String>,
