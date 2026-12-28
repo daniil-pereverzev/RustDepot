@@ -10,8 +10,8 @@ use crate::bot::app_state::AppState;
 use crate::bot::navigation::{self, Target, View};
 use crate::bot::states::{
     CategoryBannerData, CategoryEditData, CategoryNewData, CategoryTextField, DialogState,
-    EmojiLabelData, IdData, MaterialEditData, MaterialNewData, MaterialStep, MaterialTextField,
-    ReplaceFileData, SearchData, SettingEditData,
+    EmojiLabelData, IdData, LocalizationEditData, MaterialEditData, MaterialNewData, MaterialStep,
+    MaterialTextField, ReplaceFileData, SearchData, SettingEditData,
 };
 use crate::domain::settings::keys as setting_keys;
 use crate::error::{AppError, Result};
@@ -510,6 +510,10 @@ async fn handle_text(
             services::audit::log_lossy(&app.pool, actor, "settings.update", &data.key, "ok", "")
                 .await;
             admin::show_settings(app, bot, ctx, chat_id, Target::New).await
+        }
+        DialogState::LocalizationEdit => {
+            let data: LocalizationEditData = parse_data(data_json)?;
+            admin::localization::handle_text(app, bot, ctx, chat_id, data, text).await
         }
         // States that do not accept free text.
         _ => show_use_buttons(app, bot, ctx, chat_id).await,

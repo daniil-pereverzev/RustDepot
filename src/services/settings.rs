@@ -1,24 +1,25 @@
-//! Typed access to instance settings.
-
 use sqlx::SqlitePool;
 
 use crate::config::SUPPORTED_LOCALES;
 use crate::database::repositories::settings::SettingsRepo;
 use crate::domain::User;
-use crate::domain::settings::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, Sections, keys};
+use crate::domain::settings::{
+    DEFAULT_BOT_NAME, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, Sections, TOGGLE_KEYS, keys,
+};
 use crate::error::{AppError, Result};
 
 /// Snapshot of the settings used by rendering.
 #[derive(Debug, Clone)]
 pub struct SettingsView {
     pub bot_name: String,
-    pub bot_description: String,
     pub banner_file_id: Option<String>,
     pub banner_kind: String,
     pub default_locale: String,
     pub page_size: i64,
     pub emoji_pack: Option<String>,
     pub sections: Sections,
+    pub rich_menu_enabled: bool,
+    pub branding_enabled: bool,
 }
 
 pub async fn view(pool: &SqlitePool) -> Result<SettingsView> {
@@ -33,16 +34,22 @@ pub async fn view(pool: &SqlitePool) -> Result<SettingsView> {
 
     let banner_file_id = get(keys::BANNER_FILE_ID).filter(|v| !v.is_empty());
     let emoji_pack = get(keys::EMOJI_PACK).filter(|v| !v.is_empty());
+    let enabled = |key: &str| {
+        get(key)
+            .map(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(true)
+    };
 
     Ok(SettingsView {
-        bot_name: get(keys::BOT_NAME).unwrap_or_else(|| keys::BOT_NAME.to_string()),
-        bot_description: get(keys::BOT_DESCRIPTION).unwrap_or_default(),
+        bot_name: get(keys::BOT_NAME).unwrap_or_else(|| DEFAULT_BOT_NAME.to_string()),
         banner_file_id,
         banner_kind: get(keys::BANNER_KIND).unwrap_or_else(|| "photo".to_string()),
         default_locale: get(keys::DEFAULT_LOCALE).unwrap_or_else(|| "en".to_string()),
         page_size,
         emoji_pack,
         sections: Sections::from_json(&get(keys::SECTIONS).unwrap_or_default()),
+        rich_menu_enabled: enabled(keys::RICH_MENU_ENABLED),
+        branding_enabled: enabled(keys::BRANDING_ENABLED),
     })
 }
 
@@ -68,8 +75,10 @@ pub async fn set(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
             }
         }
         keys::BOT_DESCRIPTION => {
-            if value.chars().count() > 500 {
-                return Err(AppError::validation("description is too long (max 500)"));
+            // Kept for the one-time legacy migration and old callers. New
+            // editing happens through per-locale localization overrides.
+            if value.chars().count() > 4000 {
+                return Err(AppError::validation("description is too long (max 4000)"));
             }
         }
         keys::PAGE_SIZE => {
@@ -91,6 +100,11 @@ pub async fn set(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
             let _: Sections = serde_json::from_str(value)
                 .map_err(|_| AppError::validation("sections must be valid JSON"))?;
         }
+        key if TOGGLE_KEYS.contains(&key) => {
+            if !matches!(value, "0" | "1") {
+                return Err(AppError::validation("toggle value must be 0 or 1"));
+            }
+        }
         keys::BANNER_FILE_ID | keys::BANNER_KIND | keys::EMOJI_PACK => {}
         other => {
             return Err(AppError::validation(format!(
@@ -98,8 +112,14 @@ pub async fn set(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
             )));
         }
     }
+    let stored_value = if key == keys::DEFAULT_LOCALE {
+        crate::config::normalize_locale(value)
+            .ok_or_else(|| AppError::validation("unsupported locale"))?
+    } else {
+        value.to_string()
+    };
     let mut conn = pool.acquire().await?;
-    SettingsRepo::set(&mut conn, key, value).await
+    SettingsRepo::set(&mut conn, key, &stored_value).await
 }
 
 pub async fn set_page_size(pool: &SqlitePool, page_size: i64) -> Result<()> {

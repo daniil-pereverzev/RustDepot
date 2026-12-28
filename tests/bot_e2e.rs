@@ -685,3 +685,48 @@ async fn category_banner_upload_and_media_navigation_in_one_message() {
         "menu buttons in the same edit: {last}"
     );
 }
+
+#[tokio::test]
+async fn classic_photo_to_text_navigation_does_not_leave_a_stale_banner() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let (parent_id, child_id) = {
+        let mut conn = t.db.conn().await;
+        let parent = CategoryRepo::create(&mut conn, None, "Parent", "", 50)
+            .await
+            .unwrap();
+        CategoryRepo::set_banner(&mut conn, parent.id, Some("parent-banner"))
+            .await
+            .unwrap();
+        let child = CategoryRepo::create(&mut conn, Some(parent.id), "Plain", "", 10)
+            .await
+            .unwrap();
+        (parent.id, child.id)
+    };
+    let mut d = t.dispatcher();
+
+    t.feed(
+        &mut d,
+        &callback_update_on_photo(USER_ID, &format!("rd.cat.{parent_id}.0.0")),
+    )
+    .await;
+    assert_eq!(t.bodies_for("editMessageMedia").await.len(), 1);
+
+    // The destination has no photo. editMessageCaption would keep the parent
+    // banner, so navigation must send one new text message instead.
+    t.feed(
+        &mut d,
+        &callback_update_on_photo(USER_ID, &format!("rd.cat.{child_id}.0.0")),
+    )
+    .await;
+
+    let sent = t.bodies_for("sendMessage").await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("Plain"));
+    assert!(t.bodies_for("editMessageCaption").await.is_empty());
+    assert_eq!(
+        t.bodies_for("editMessageMedia").await.len(),
+        1,
+        "the text destination must not reuse the parent media edit"
+    );
+}

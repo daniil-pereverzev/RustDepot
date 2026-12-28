@@ -26,18 +26,12 @@ pub fn message_target(query: &CallbackQuery) -> Option<(i64, Target)> {
     let message = query.message.as_deref()?;
     let chat_id = message.chat().id();
     let message_id = message.message_id();
-    let is_photo = matches!(
-        message,
-        MaybeInaccessibleMessage::Message(Message::Photo(_))
-    );
-    Some((
-        chat_id,
-        if is_photo {
-            Target::EditCaption(message_id)
-        } else {
-            Target::EditText(message_id)
-        },
-    ))
+    let target = match message {
+        MaybeInaccessibleMessage::Message(Message::Photo(_)) => Target::EditCaption(message_id),
+        MaybeInaccessibleMessage::Message(Message::RichMessage(_)) => Target::EditRich(message_id),
+        _ => Target::EditText(message_id),
+    };
+    Some((chat_id, target))
 }
 
 /// Owner-only admin actions (everything else `a_*` needs content manager).

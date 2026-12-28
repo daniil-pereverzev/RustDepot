@@ -73,6 +73,15 @@ impl Config {
         })
     }
 
+    /// Numeric Telegram bot id from the token. This non-secret value scopes
+    /// cached `file_id` values, which Telegram binds to one specific bot.
+    pub fn bot_id(&self) -> &str {
+        self.bot_token
+            .split_once(':')
+            .map(|(id, _)| id)
+            .unwrap_or("unknown")
+    }
+
     /// Path of the SQLite database file inside [`Self::data_dir`].
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("rustdepot.db")

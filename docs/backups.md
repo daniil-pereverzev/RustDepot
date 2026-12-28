@@ -54,6 +54,6 @@ Rehearse the restore procedure with a copy of real data before you need it. The 
 
 ## What is NOT backed up
 
-- **Telegram `file_id` values are bound to the bot instance that received them.** The database stores only `file_id` / `file_unique_id` references — never file content. Restoring the database **on the same bot token** keeps all files working. Restoring it onto a **different bot** does not transfer files: every `file_id` (material files and the banner photo) becomes invalid and must be re-uploaded through the admin panel.
+- **Telegram `file_id` values are bound to the bot instance that received them.** The database stores only `file_id` / `file_unique_id` references — never file content. Restoring the database **on the same bot token** keeps all files working. Restoring it onto a **different bot** does not transfer files: material files and admin-uploaded banners must be re-uploaded through the admin panel. Embedded standard-banner cache keys are scoped by numeric bot id, so foreign cached ids are ignored and the embedded artwork is uploaded lazily again; a stale id for the same bot is evicted and retried automatically.
 - The bot token itself (`BOT_TOKEN`) and other environment configuration are not in the database; keep them in your secret storage.
 - In-memory state (the rate limiter, the process-wide custom-emoji fallback flag) is intentionally not persisted; it resets on restart.

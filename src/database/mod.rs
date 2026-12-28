@@ -56,6 +56,15 @@ pub async fn seed(pool: &SqlitePool, config: &Config) -> Result<()> {
     let now = now_unix();
     let mut tx = pool.begin().await?;
 
+    // Instance default locale comes from the environment on first seed. It
+    // must be inserted before defaults, otherwise the default `en` row wins
+    // the conflict and a configured ru/uk locale is silently ignored.
+    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT (key) DO NOTHING")
+        .bind(settings::keys::DEFAULT_LOCALE)
+        .bind(&config.default_locale)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
     // Settings defaults (never overwrite existing values).
     for (key, value) in settings::defaults() {
         sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT (key) DO NOTHING")
@@ -65,13 +74,6 @@ pub async fn seed(pool: &SqlitePool, config: &Config) -> Result<()> {
             .execute(&mut *tx)
             .await?;
     }
-    // Instance default locale comes from the environment on first seed.
-    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT (key) DO NOTHING")
-        .bind(settings::keys::DEFAULT_LOCALE)
-        .bind(&config.default_locale)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
 
     // One-time content seed, guarded by a marker so admin deletions and
     // locale changes never cause duplicates.

@@ -1,6 +1,8 @@
 //! Administrative panel handlers: /admin, material wizard, material /
 //! category / status / emoji / admin / settings management, stats, audit log.
 
+pub(crate) mod localization;
+
 use telers::errors::HandlerError;
 use telers::prelude::*;
 
@@ -96,6 +98,9 @@ pub async fn handle_action(
 ) -> Result<()> {
     let app = &ctx.app;
     let actor = ctx.user.id;
+    if cb.action == "a_loc" {
+        return localization::handle_action(bot, ctx, cb, chat_id, target).await;
+    }
     match cb.action.as_str() {
         "a_menu" => show_admin_menu(app, bot, ctx, chat_id, target, None).await,
 
@@ -1035,7 +1040,6 @@ pub async fn handle_action(
             let key = cb.arg_str(0).ok_or_else(stale)?;
             if ![
                 setting_keys::BOT_NAME,
-                setting_keys::BOT_DESCRIPTION,
                 setting_keys::PAGE_SIZE,
                 setting_keys::DEFAULT_LOCALE,
             ]
@@ -1090,6 +1094,21 @@ pub async fn handle_action(
             services::settings::set(&app.pool, setting_keys::BANNER_FILE_ID, "").await?;
             services::audit::log_lossy(&app.pool, actor, "settings.banner_clear", "", "ok", "")
                 .await;
+            show_settings(app, bot, ctx, chat_id, target).await
+        }
+        "a_toggle" => {
+            let settings = ctx.settings().await?;
+            let (key, enabled) = match cb.arg_str(0) {
+                Some("rich") => (setting_keys::RICH_MENU_ENABLED, settings.rich_menu_enabled),
+                Some("branding") => (setting_keys::BRANDING_ENABLED, settings.branding_enabled),
+                _ => return Err(stale()),
+            };
+            let value = if enabled { "0" } else { "1" };
+            services::settings::set(&app.pool, key, value).await?;
+            if key == setting_keys::RICH_MENU_ENABLED {
+                app.set_rich_messages_runtime(value == "1");
+            }
+            services::audit::log_lossy(&app.pool, actor, "settings.toggle", key, "ok", "").await;
             show_settings(app, bot, ctx, chat_id, target).await
         }
         "a_section" => {

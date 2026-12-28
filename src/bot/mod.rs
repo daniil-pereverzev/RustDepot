@@ -1,6 +1,7 @@
 //! Telegram-facing layer: handlers, keyboards, rendering, navigation.
 
 pub mod app_state;
+pub mod branding;
 pub mod callback;
 pub mod handlers;
 pub mod keyboards;
@@ -58,6 +59,7 @@ pub fn build_router() -> Router {
 pub async fn run(config: Config, pool: sqlx::SqlitePool) -> Result<()> {
     let locales = Locales::load_embedded()?;
     let app = AppState::new(pool, config, locales);
+    app.initialize_localization().await?;
 
     let bot = Bot::new(app.config.bot_token.clone());
     let router = build_router();

@@ -490,6 +490,17 @@ async fn settings_validation() {
         .unwrap();
     let view = services::settings::view(&db.pool).await.unwrap();
     assert_eq!(view.page_size, 12);
+    services::settings::set(&db.pool, "default_locale", "ua")
+        .await
+        .unwrap();
+    assert_eq!(
+        services::settings::view(&db.pool)
+            .await
+            .unwrap()
+            .default_locale,
+        "uk",
+        "locale aliases are stored in canonical form"
+    );
 }
 
 #[tokio::test]
@@ -661,4 +672,488 @@ async fn replace_file_swaps_telegram_reference_keeping_row_and_position() {
         matches!(err, AppError::NotFound(_) | AppError::Forbidden(_)),
         "cross-material replace rejected"
     );
+}
+
+#[tokio::test]
+async fn localization_overrides_are_per_locale_persistent_and_resettable() {
+    let db = setup().await;
+    let locales = rustdepot::localization::Locales::load_embedded().unwrap();
+    let default_ru = locales.get("ru", services::localization::GREETING);
+    let default_uk = locales.get("uk", services::localization::GREETING);
+    let default_en = locales.get("en", services::localization::GREETING);
+    let default_footer = locales.get("ru", services::localization::FOOTER_HOSTING_NAME);
+
+    services::localization::set_override(
+        &db.pool,
+        "ru",
+        services::localization::GREETING,
+        "RU custom",
+    )
+    .await
+    .unwrap();
+    services::localization::set_override(
+        &db.pool,
+        "uk",
+        services::localization::GREETING,
+        "UK custom",
+    )
+    .await
+    .unwrap();
+    locales.replace_overrides(
+        services::localization::load_overrides(&db.pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        locales.get("ru", services::localization::GREETING),
+        "RU custom"
+    );
+    assert_eq!(
+        locales.get("uk", services::localization::GREETING),
+        "UK custom"
+    );
+    assert_eq!(
+        locales.get("en", services::localization::GREETING),
+        default_en
+    );
+
+    services::localization::set_override(
+        &db.pool,
+        "ru",
+        services::localization::FOOTER_HOSTING_NAME,
+        "Custom host",
+    )
+    .await
+    .unwrap();
+    let canonical = services::localization::set_override(
+        &db.pool,
+        "ru",
+        services::localization::FOOTER_HOSTING_URL,
+        "  https://example.com  ",
+    )
+    .await
+    .unwrap();
+    assert_eq!(canonical, "https://example.com");
+    let stored = services::localization::load_overrides(&db.pool)
+        .await
+        .unwrap();
+    assert!(stored.iter().any(|(locale, key, value)| {
+        locale == "ru"
+            && key == services::localization::FOOTER_HOSTING_URL
+            && value == "https://example.com"
+    }));
+
+    services::localization::set_override(
+        &db.pool,
+        "ru",
+        services::localization::FOOTER_ENABLED,
+        "0",
+    )
+    .await
+    .unwrap();
+    let mut footer_keys = vec![services::localization::FOOTER_ENABLED];
+    footer_keys.extend(services::localization::FOOTER_CONTENT_KEYS);
+    services::localization::reset_many(&db.pool, "ru", &footer_keys)
+        .await
+        .unwrap();
+    locales.replace_overrides(
+        services::localization::load_overrides(&db.pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        locales.get("ru", services::localization::FOOTER_HOSTING_NAME),
+        default_footer
+    );
+    assert_eq!(
+        locales.get("ru", services::localization::FOOTER_ENABLED),
+        "1"
+    );
+    assert_eq!(
+        locales.get("ru", services::localization::GREETING),
+        "RU custom",
+        "footer reset must not touch the greeting"
+    );
+
+    services::localization::reset_override(&db.pool, "ru", services::localization::GREETING)
+        .await
+        .unwrap();
+    locales.replace_overrides(
+        services::localization::load_overrides(&db.pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        locales.get("ru", services::localization::GREETING),
+        default_ru
+    );
+    assert_eq!(
+        locales.get("uk", services::localization::GREETING),
+        "UK custom"
+    );
+    assert_ne!(default_uk, "UK custom");
+
+    assert!(
+        services::localization::validate_value("de", services::localization::GREETING, "value")
+            .is_err()
+    );
+    assert!(
+        services::localization::validate_value(
+            "ru",
+            services::localization::FOOTER_HOSTING_URL,
+            "javascript:alert(1)"
+        )
+        .is_err()
+    );
+    assert!(
+        services::localization::validate_value(
+            "ru",
+            services::localization::GREETING_ENABLED,
+            "yes"
+        )
+        .is_err()
+    );
+    for invalid in [
+        "   ",
+        "https://",
+        "http:///path",
+        "https://example.com:bad",
+        "https://example.com:99999",
+        "https://user@/",
+        "https://[:::1]",
+        "https://256.256.256.256/",
+    ] {
+        assert!(
+            services::localization::validate_value(
+                "ru",
+                services::localization::FOOTER_HOSTING_URL,
+                invalid
+            )
+            .is_err(),
+            "invalid URL accepted: {invalid:?}"
+        );
+    }
+    assert!(
+        services::localization::validate_value(
+            "ru",
+            services::localization::FOOTER_HOSTING_URL,
+            "  https://example.com:8443/path  "
+        )
+        .is_ok(),
+        "a numeric port and surrounding storage whitespace are valid"
+    );
+    assert!(
+        services::localization::validate_value(
+            "ru",
+            services::localization::GREETING,
+            "unsupported &nbsp; entity"
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn localization_startup_canonicalizes_legacy_urls_and_rejects_invalid_rows() {
+    let t = setup_bot().await;
+    let valid_storage = format!("locale.ru.{}", services::localization::FOOTER_HOSTING_URL);
+    let invalid_storage = format!("locale.uk.{}", services::localization::FOOTER_HOSTING_URL);
+    let whitespace_storage = format!("locale.en.{}", services::localization::FOOTER_HOSTING_URL);
+    {
+        let mut conn = t.db.conn().await;
+        rustdepot::database::repositories::settings::SettingsRepo::set(
+            &mut conn,
+            &valid_storage,
+            "  https://example.com  ",
+        )
+        .await
+        .unwrap();
+        rustdepot::database::repositories::settings::SettingsRepo::set(
+            &mut conn,
+            &invalid_storage,
+            "https://example.com:bad",
+        )
+        .await
+        .unwrap();
+        rustdepot::database::repositories::settings::SettingsRepo::set(
+            &mut conn,
+            &whitespace_storage,
+            "   ",
+        )
+        .await
+        .unwrap();
+    }
+
+    t.app.initialize_localization().await.unwrap();
+
+    assert_eq!(
+        t.app
+            .locales
+            .get("ru", services::localization::FOOTER_HOSTING_URL),
+        "https://example.com"
+    );
+    let (stored, whitespace) = {
+        let mut conn = t.db.conn().await;
+        let stored = rustdepot::database::repositories::settings::SettingsRepo::get(
+            &mut conn,
+            &valid_storage,
+        )
+        .await
+        .unwrap();
+        let whitespace = rustdepot::database::repositories::settings::SettingsRepo::get(
+            &mut conn,
+            &whitespace_storage,
+        )
+        .await
+        .unwrap();
+        (stored, whitespace)
+    };
+    assert_eq!(stored.as_deref(), Some("https://example.com"));
+    assert_eq!(
+        whitespace.as_deref(),
+        Some("   "),
+        "a whitespace-only invalid row must not be rewritten as an empty override"
+    );
+    let embedded = rustdepot::localization::Locales::load_embedded().unwrap();
+    assert_eq!(
+        t.app
+            .locales
+            .get("uk", services::localization::FOOTER_HOSTING_URL),
+        embedded.get("uk", services::localization::FOOTER_HOSTING_URL),
+        "an invalid legacy row must use the embedded fallback"
+    );
+    assert_eq!(
+        t.app
+            .locales
+            .get("en", services::localization::FOOTER_HOSTING_URL),
+        embedded.get("en", services::localization::FOOTER_HOSTING_URL),
+        "a whitespace-only row must not suppress the embedded URL"
+    );
+}
+
+#[tokio::test]
+async fn localization_dialog_clear_is_scoped_to_the_expected_state_and_payload() {
+    let db = setup().await;
+    let state = rustdepot::bot::states::DialogState::LocalizationEdit.as_str();
+    let edit = rustdepot::bot::states::LocalizationEditData {
+        locale: "ru".into(),
+        key: services::localization::GREETING.into(),
+    };
+    services::dialogs::set_data(&db.pool, OWNER_ID, &state, &edit)
+        .await
+        .unwrap();
+
+    let cleared = services::dialogs::clear_localization_edit(
+        &db.pool,
+        OWNER_ID,
+        &state,
+        Some("ru"),
+        Some(services::localization::FOOTER_HOSTING_NAME),
+    )
+    .await
+    .unwrap();
+    assert!(!cleared, "a different field must not be cleared");
+    assert!(
+        services::dialogs::get(&db.pool, OWNER_ID)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let replacement = rustdepot::bot::states::MaterialNewData::new();
+    services::dialogs::set_data(
+        &db.pool,
+        OWNER_ID,
+        &rustdepot::bot::states::DialogState::MaterialNew.as_str(),
+        &replacement,
+    )
+    .await
+    .unwrap();
+    let cleared = services::dialogs::clear_localization_edit(
+        &db.pool,
+        OWNER_ID,
+        &state,
+        Some("ru"),
+        Some(services::localization::GREETING),
+    )
+    .await
+    .unwrap();
+    assert!(!cleared, "an unrelated newer dialog must survive");
+    let current = services::dialogs::get(&db.pool, OWNER_ID)
+        .await
+        .unwrap()
+        .expect("replacement dialog");
+    assert_eq!(
+        rustdepot::bot::states::DialogState::parse(&current.state),
+        Some(rustdepot::bot::states::DialogState::MaterialNew)
+    );
+
+    services::dialogs::set_data(&db.pool, OWNER_ID, &state, &edit)
+        .await
+        .unwrap();
+    let cleared = services::dialogs::clear_localization_edit(
+        &db.pool,
+        OWNER_ID,
+        &state,
+        Some("ru"),
+        Some(services::localization::GREETING),
+    )
+    .await
+    .unwrap();
+    assert!(cleared, "the exact matching edit is cleared");
+    assert!(
+        services::dialogs::get(&db.pool, OWNER_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn legacy_description_migrates_once_to_the_instance_default_locale() {
+    let db = setup_with_locale("ru").await;
+    services::settings::set(
+        &db.pool,
+        rustdepot::domain::settings::keys::BOT_DESCRIPTION,
+        "Legacy description",
+    )
+    .await
+    .unwrap();
+    services::localization::migrate_legacy_description(&db.pool)
+        .await
+        .unwrap();
+
+    // A second run must not overwrite the migrated value, even if the legacy
+    // key is changed later by an old caller.
+    services::settings::set(
+        &db.pool,
+        rustdepot::domain::settings::keys::BOT_DESCRIPTION,
+        "Changed later",
+    )
+    .await
+    .unwrap();
+    services::localization::migrate_legacy_description(&db.pool)
+        .await
+        .unwrap();
+
+    let stored = services::localization::load_overrides(&db.pool)
+        .await
+        .unwrap();
+    assert!(stored.iter().any(|(locale, key, value)| {
+        locale == "ru" && key == services::localization::GREETING && value == "Legacy description"
+    }));
+    assert!(
+        !stored
+            .iter()
+            .any(|(locale, key, _)| locale == "en" && key == services::localization::GREETING)
+    );
+}
+
+#[tokio::test]
+async fn legacy_migration_normalizes_aliases_and_preserves_existing_overrides() {
+    let db = setup().await;
+    {
+        let mut conn = db.conn().await;
+        rustdepot::database::repositories::settings::SettingsRepo::set(
+            &mut conn,
+            rustdepot::domain::settings::keys::DEFAULT_LOCALE,
+            "ua",
+        )
+        .await
+        .unwrap();
+    }
+    services::settings::set(
+        &db.pool,
+        rustdepot::domain::settings::keys::BOT_DESCRIPTION,
+        "Alias legacy",
+    )
+    .await
+    .unwrap();
+    services::localization::migrate_legacy_description(&db.pool)
+        .await
+        .unwrap();
+    let stored = services::localization::load_overrides(&db.pool)
+        .await
+        .unwrap();
+    assert!(stored.iter().any(|(locale, key, value)| {
+        locale == "uk" && key == services::localization::GREETING && value == "Alias legacy"
+    }));
+
+    let existing_db = setup_with_locale("uk").await;
+    services::localization::set_override(
+        &existing_db.pool,
+        "uk",
+        services::localization::GREETING,
+        "Existing choice",
+    )
+    .await
+    .unwrap();
+    services::settings::set(
+        &existing_db.pool,
+        rustdepot::domain::settings::keys::BOT_DESCRIPTION,
+        "Must not overwrite",
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        services::localization::migrate_legacy_description(&existing_db.pool)
+            .await
+            .unwrap();
+    }
+    let stored = services::localization::load_overrides(&existing_db.pool)
+        .await
+        .unwrap();
+    assert!(stored.iter().any(|(locale, key, value)| {
+        locale == "uk" && key == services::localization::GREETING && value == "Existing choice"
+    }));
+    assert!(
+        !stored
+            .iter()
+            .any(|(_, _, value)| value == "Must not overwrite")
+    );
+}
+
+#[tokio::test]
+async fn localization_mutations_are_serialized_and_memory_matches_db() {
+    let t = setup_bot().await;
+    let initial = t
+        .app
+        .locales
+        .text("ru", services::localization::GREETING_ENABLED);
+    let (first, second) = tokio::join!(
+        t.app
+            .toggle_localization_override("ru", services::localization::GREETING_ENABLED),
+        t.app
+            .toggle_localization_override("ru", services::localization::GREETING_ENABLED)
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    assert_eq!(
+        t.app
+            .locales
+            .text("ru", services::localization::GREETING_ENABLED),
+        initial,
+        "two serialized toggles cancel each other"
+    );
+
+    let keys = [services::localization::GREETING];
+    for index in 0..12 {
+        let value = format!("value-{index}");
+        let (set, reset) = tokio::join!(
+            t.app
+                .set_localization_override("ru", services::localization::GREETING, &value),
+            t.app.reset_localization_overrides("ru", &keys)
+        );
+        set.unwrap();
+        reset.unwrap();
+        let fresh = rustdepot::localization::Locales::load_embedded().unwrap();
+        fresh.replace_overrides(
+            services::localization::load_overrides(&t.db.pool)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            fresh.get("ru", services::localization::GREETING),
+            t.app.locales.get("ru", services::localization::GREETING),
+            "DB and memory diverged at iteration {index}"
+        );
+    }
 }

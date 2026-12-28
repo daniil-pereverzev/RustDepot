@@ -2,6 +2,9 @@
 //! Every user-visible text is built here from localization keys.
 //! All dynamic user content is HTML-escaped in this module.
 
+pub mod localization;
+pub mod rich;
+
 use crate::domain::{Category, MaterialCard};
 use crate::localization::Locales;
 use crate::services::catalog::Page;
@@ -90,9 +93,19 @@ impl<'a> Renderer<'a> {
     pub fn main_menu(&self, settings: &SettingsView) -> String {
         let name = escape_html(&settings.bot_name);
         let mut text = self.tf("menu.welcome", &[("name", &name)]);
-        if !settings.bot_description.trim().is_empty() {
-            text.push_str("\n\n");
-            text.push_str(&escape_html(&settings.bot_description));
+        if self.locales.text(self.locale, "menu.greeting_enabled") == "1" {
+            let description = self.t("menu.default_description");
+            if !description.trim().is_empty() {
+                text.push_str("\n\n");
+                if rich::validate_formatting(&description) {
+                    // Admin-approved subset: tags are whitelisted, entities
+                    // and HTTP(S) links are validated by the rich parser.
+                    // Plain text is unchanged; invalid raw '&' is escaped.
+                    text.push_str(&description);
+                } else {
+                    text.push_str(&escape_html(&description));
+                }
+            }
         }
         text
     }
@@ -402,19 +415,23 @@ impl<'a> Renderer<'a> {
         ));
         text.push('\n');
         text.push_str(&self.tf(
-            "admin.set_description",
-            &[(
-                "value",
-                &escape_html(&truncate(&settings.bot_description, 60)),
-            )],
-        ));
-        text.push('\n');
-        text.push_str(&self.tf(
             "admin.set_page_size",
             &[("value", &settings.page_size.to_string())],
         ));
         text.push('\n');
         text.push_str(&self.tf("admin.set_locale", &[("value", &settings.default_locale)]));
+        for (key, enabled) in [
+            ("admin.set_rich_menu", settings.rich_menu_enabled),
+            ("admin.set_branding", settings.branding_enabled),
+        ] {
+            let value = self.t(if enabled {
+                "common.enabled"
+            } else {
+                "common.disabled"
+            });
+            text.push('\n');
+            text.push_str(&self.tf(key, &[("value", &value)]));
+        }
         let banner = if settings.banner_file_id.is_some() {
             self.t("admin.banner_set")
         } else {

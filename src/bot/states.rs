@@ -42,6 +42,8 @@ pub enum DialogState {
     AdminAdd,
     /// Admin is entering a new value for a setting.
     SettingEdit,
+    /// Admin is editing a greeting/footer value for one locale.
+    LocalizationEdit,
     /// Admin is sending a banner photo for a category.
     CategoryBannerUpload,
     /// Admin is sending a banner photo for the instance-wide menu banner.
@@ -225,6 +227,13 @@ pub struct SettingEditData {
     pub key: String,
 }
 
+/// Payload for a persisted per-locale greeting/footer edit dialog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalizationEditData {
+    pub locale: String,
+    pub key: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +245,7 @@ mod tests {
             DialogState::MaterialNew,
             DialogState::MaterialReplaceFile,
             DialogState::IconPick,
+            DialogState::LocalizationEdit,
             DialogState::BannerUpload,
         ] {
             let raw = state.as_str();

@@ -8,6 +8,7 @@ use telers::types::MessageText;
 
 use crate::bot::Ctx;
 use crate::bot::app_state::AppState;
+use crate::bot::branding;
 use crate::bot::callback::Callback;
 use crate::bot::keyboards::{CTX_MENU, MAIN_MENU_PAGE_SIZE, cb, ctx_category};
 use crate::bot::navigation::{self, Target, View};
@@ -66,13 +67,18 @@ pub async fn show_main_menu(
     let kb = ctx.kb();
     let markup = kb.main_menu(&settings, &categories, &page_info);
     let text = r.main_menu(&settings);
-    // Render the banner on every show, not only the first send: navigating
-    // back to the menu from a banner screen restores the general banner in
-    // the same message via editMessageMedia.
+    // Admin artwork wins; otherwise the embedded PromptDepot banner is used
+    // when standard branding is enabled. Rich and classic fallbacks share the
+    // same localized footer content but render it in their own format.
     let view = match &settings.banner_file_id {
-        Some(banner) => View::photo(banner.clone(), text, Some(markup)),
-        None => View::text(text, Some(markup)),
-    };
+        Some(banner) => View::user_photo(banner.clone(), text, Some(markup), &ctx.locale),
+        None if settings.branding_enabled => {
+            View::user_asset(branding::main_menu_asset(), text, Some(markup), &ctx.locale)
+        }
+        None => View::user_text(text, Some(markup), &ctx.locale),
+    }
+    .with_rich_footer()
+    .with_classic_footer(r.footer_view());
     navigation::show(app, bot, chat_id, target, view)
         .await
         .map_err(tg)
@@ -131,7 +137,11 @@ pub async fn handle_action(
                 bot,
                 chat_id,
                 target,
-                View::text(r.language_view(), Some(kb.language(&ctx.locale))),
+                View::user_text(
+                    r.language_view(),
+                    Some(kb.language(&ctx.locale)),
+                    &ctx.locale,
+                ),
             )
             .await
             .map_err(tg)
@@ -192,17 +202,19 @@ async fn show_category(
     let kb = ctx.kb();
     let text = r.category_view(&category, &breadcrumbs, subs_info.total, mats_info.total);
     let markup = kb.category_view(&category, &subs, &subs_info, &mats, &mats_info);
-    // Banner resolution: the category's own banner wins; without one the
-    // instance-wide banner is used; with neither the screen stays text-only.
-    // On photo messages navigation swaps banner+caption+buttons in one
-    // message via editMessageMedia, so "back" restores the previous screen.
-    let banner = category
-        .banner_file_id
-        .clone()
-        .or_else(|| settings.banner_file_id.clone());
-    let view = match banner {
-        Some(file_id) => View::photo(file_id, text, Some(markup)),
-        None => View::text(text, Some(markup)),
+    // Priority: admin category banner → matching embedded category artwork →
+    // admin instance banner → text only. Rich navigation changes the banner
+    // inside one message; classic photo navigation keeps editMessageMedia.
+    let view = if let Some(file_id) = category.banner_file_id.clone() {
+        View::user_photo(file_id, text, Some(markup), &ctx.locale)
+    } else if settings.branding_enabled
+        && let Some(asset) = branding::for_category(&category.name)
+    {
+        View::user_asset(asset, text, Some(markup), &ctx.locale)
+    } else if let Some(file_id) = settings.banner_file_id.clone() {
+        View::user_photo(file_id, text, Some(markup), &ctx.locale)
+    } else {
+        View::user_text(text, Some(markup), &ctx.locale)
     };
     navigation::show(app, bot, chat_id, target, view)
         .await
@@ -233,9 +245,15 @@ async fn show_material_card(
     let kb = ctx.kb();
     let text = r.material_card(&card);
     let markup = kb.material_card(&card, ctx_str);
-    navigation::show(app, bot, chat_id, target, View::text(text, Some(markup)))
-        .await
-        .map_err(tg)
+    navigation::show(
+        app,
+        bot,
+        chat_id,
+        target,
+        View::user_text(text, Some(markup), &ctx.locale),
+    )
+    .await
+    .map_err(tg)
 }
 
 async fn show_unavailable(
@@ -253,7 +271,7 @@ async fn show_unavailable(
         bot,
         chat_id,
         Target::New,
-        View::text(r.material_unavailable(), Some(markup)),
+        View::user_text(r.material_unavailable(), Some(markup), &ctx.locale),
     )
     .await
     .map_err(tg)
@@ -314,9 +332,15 @@ async fn show_latest(
     let kb = ctx.kb();
     let text = r.latest_view(page_info.total);
     let markup = kb.latest(&materials, &page_info);
-    navigation::show(app, bot, chat_id, target, View::text(text, Some(markup)))
-        .await
-        .map_err(tg)
+    navigation::show(
+        app,
+        bot,
+        chat_id,
+        target,
+        View::user_text(text, Some(markup), &ctx.locale),
+    )
+    .await
+    .map_err(tg)
 }
 
 /// Start the search dialog: the next text message is the query.
@@ -341,7 +365,11 @@ async fn start_search(
         bot,
         chat_id,
         target,
-        View::text(r.t("search.prompt"), Some(kb.back_only(cb("menu", &["0"])))),
+        View::user_text(
+            r.t("search.prompt"),
+            Some(kb.back_only(cb("menu", &["0"]))),
+            &ctx.locale,
+        ),
     )
     .await
     .map_err(tg)
@@ -364,9 +392,15 @@ pub async fn show_search_results(
     let kb = ctx.kb();
     let text = r.search_results(query, page_info.total);
     let markup = kb.search_results(&materials, &page_info);
-    navigation::show(app, bot, chat_id, target, View::text(text, Some(markup)))
-        .await
-        .map_err(tg)
+    navigation::show(
+        app,
+        bot,
+        chat_id,
+        target,
+        View::user_text(text, Some(markup), &ctx.locale),
+    )
+    .await
+    .map_err(tg)
 }
 
 async fn show_search_page(

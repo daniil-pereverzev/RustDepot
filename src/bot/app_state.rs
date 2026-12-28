@@ -9,6 +9,9 @@ use sqlx::SqlitePool;
 use crate::config::Config;
 use crate::localization::Locales;
 
+type AssetLock = Arc<tokio::sync::Mutex<()>>;
+type AssetLocks = Arc<Mutex<HashMap<&'static str, AssetLock>>>;
+
 /// Fixed-window per-user rate limiter (in-memory; resets on restart, which is
 /// acceptable for abuse protection).
 pub struct RateLimiter {
@@ -60,6 +63,12 @@ pub struct AppState {
     /// When false, keyboards are built without custom emoji icons
     /// (fallback after telegram rejected them, or no pack imported).
     pub emoji_enabled: Arc<AtomicBool>,
+    /// Process-wide rich-message fallback after Telegram rejects a rich request.
+    pub rich_messages_enabled: Arc<AtomicBool>,
+    /// Per-asset upload locks: one flood-limited banner must not block others.
+    asset_upload_locks: AssetLocks,
+    /// Serializes localization DB mutations with their in-memory mirror.
+    pub localization_lock: Arc<tokio::sync::Mutex<()>>,
     pub limiter: Arc<RateLimiter>,
 }
 
@@ -70,8 +79,76 @@ impl AppState {
             config: Arc::new(config),
             locales: Arc::new(locales),
             emoji_enabled: Arc::new(AtomicBool::new(true)),
+            rich_messages_enabled: Arc::new(AtomicBool::new(true)),
+            asset_upload_locks: Arc::new(Mutex::new(HashMap::new())),
+            localization_lock: Arc::new(tokio::sync::Mutex::new(())),
             limiter: Arc::new(RateLimiter::new(40, 15)),
         }
+    }
+
+    /// Load persistent per-locale overrides after the database seed/migration.
+    pub async fn initialize_localization(&self) -> crate::error::Result<()> {
+        let _guard = self.localization_lock.lock().await;
+        crate::services::localization::migrate_legacy_description(&self.pool).await?;
+        let overrides = crate::services::localization::load_overrides(&self.pool).await?;
+        self.locales.replace_overrides(overrides);
+        Ok(())
+    }
+
+    /// Write a localization override and update its memory mirror in the same
+    /// serialized critical section. The returned DB value is canonicalized.
+    pub async fn set_localization_override(
+        &self,
+        locale: &str,
+        key: &str,
+        value: &str,
+    ) -> crate::error::Result<()> {
+        let _guard = self.localization_lock.lock().await;
+        let stored =
+            crate::services::localization::set_override(&self.pool, locale, key, value).await?;
+        self.locales.set_override(locale, key, stored);
+        Ok(())
+    }
+
+    pub async fn reset_localization_overrides(
+        &self,
+        locale: &str,
+        keys: &[&str],
+    ) -> crate::error::Result<()> {
+        let _guard = self.localization_lock.lock().await;
+        crate::services::localization::reset_many(&self.pool, locale, keys).await?;
+        for key in keys {
+            self.locales.clear_override(locale, key);
+        }
+        Ok(())
+    }
+
+    pub async fn toggle_localization_override(
+        &self,
+        locale: &str,
+        key: &str,
+    ) -> crate::error::Result<String> {
+        let _guard = self.localization_lock.lock().await;
+        let value = if self.locales.text(locale, key) == "1" {
+            "0"
+        } else {
+            "1"
+        };
+        let stored =
+            crate::services::localization::set_override(&self.pool, locale, key, value).await?;
+        self.locales.set_override(locale, key, stored.clone());
+        Ok(stored)
+    }
+
+    pub fn asset_upload_lock(&self, asset_key: &'static str) -> AssetLock {
+        let mut locks = self
+            .asset_upload_locks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        locks
+            .entry(asset_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn icons_enabled(&self) -> bool {
@@ -82,6 +159,24 @@ impl AppState {
     pub fn disable_icons(&self) {
         self.emoji_enabled.store(false, Ordering::Relaxed);
         tracing::warn!("custom emoji disabled: telegram rejected icon_custom_emoji_id");
+    }
+
+    pub fn rich_messages_enabled(&self) -> bool {
+        self.rich_messages_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Disable rich messages process-wide after a rejected rich API request.
+    /// The setting remains persistent; this flag is a conservative runtime
+    /// fallback and resets on restart, like the custom-emoji fallback.
+    pub fn disable_rich_messages(&self) {
+        self.rich_messages_enabled.store(false, Ordering::Relaxed);
+        tracing::warn!("rich messages disabled for this process: telegram rejected a rich request");
+    }
+
+    /// Apply an explicit admin toggle to the runtime fallback flag as well as
+    /// the persistent setting. A rejected request can still disable it again.
+    pub fn set_rich_messages_runtime(&self, enabled: bool) {
+        self.rich_messages_enabled.store(enabled, Ordering::Relaxed);
     }
 }
 

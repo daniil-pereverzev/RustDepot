@@ -38,3 +38,36 @@ pub async fn clear(pool: &SqlitePool, user_id: i64) -> Result<()> {
     let mut conn = pool.acquire().await?;
     DialogRepo::clear(&mut conn, user_id).await
 }
+
+/// Clear a localization edit only when its state and payload still match.
+/// The final conditional delete protects a newer dialog installed after the
+/// read, including during in-flight free-text input.
+pub async fn clear_localization_edit(
+    pool: &SqlitePool,
+    user_id: i64,
+    state: &str,
+    locale: Option<&str>,
+    key: Option<&str>,
+) -> Result<bool> {
+    let mut conn = pool.acquire().await?;
+    let Some(record) = DialogRepo::get(&mut conn, user_id).await? else {
+        return Ok(false);
+    };
+    if record.state != state {
+        return Ok(false);
+    }
+    if locale.is_none() && key.is_none() {
+        return DialogRepo::clear_if_unchanged(&mut conn, user_id, &record.state, &record.data)
+            .await;
+    }
+    let data: serde_json::Value = parse_data(&record)?;
+    let field_matches = |field: &str, expected: Option<&str>| {
+        expected.is_none_or(|expected| {
+            data.get(field).and_then(serde_json::Value::as_str) == Some(expected)
+        })
+    };
+    if !field_matches("locale", locale) || !field_matches("key", key) {
+        return Ok(false);
+    }
+    DialogRepo::clear_if_unchanged(&mut conn, user_id, &record.state, &record.data).await
+}

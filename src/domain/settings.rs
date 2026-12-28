@@ -1,9 +1,10 @@
-//! Instance settings: known keys, defaults and typed access helpers.
 //! Values are stored in the `settings` table as TEXT.
 
 /// Settings keys. Kept as constants to avoid typos across the codebase.
 pub mod keys {
     pub const BOT_NAME: &str = "bot_name";
+    /// Legacy instance-wide description, migrated once into the default
+    /// locale's `menu.default_description` override.
     pub const BOT_DESCRIPTION: &str = "bot_description";
     /// Telegram file_id of the banner photo (sent with /start).
     pub const BANNER_FILE_ID: &str = "banner_file_id";
@@ -17,11 +18,19 @@ pub mod keys {
     pub const EMOJI_PACK: &str = "emoji_pack";
     /// JSON object of enabled user sections, e.g. {"search":true,"latest":true}.
     pub const SECTIONS: &str = "sections";
+    /// Use Telegram Rich Messages for user-facing navigation when available.
+    pub const RICH_MENU_ENABLED: &str = "rich_menu_enabled";
+    /// Use the bundled standard banners when no admin banner overrides them.
+    pub const BRANDING_ENABLED: &str = "branding_enabled";
 }
 
 pub const DEFAULT_BOT_NAME: &str = "RustDepot";
 pub const DEFAULT_PAGE_SIZE: i64 = 8;
 pub const MAX_PAGE_SIZE: i64 = 50;
+
+/// Boolean settings exposed as admin toggles. Greeting/footer content and
+/// enablement are localized separately through `services::localization`.
+pub const TOGGLE_KEYS: [&str; 2] = [keys::RICH_MENU_ENABLED, keys::BRANDING_ENABLED];
 
 /// Default values applied by the idempotent seed at startup.
 pub fn defaults() -> Vec<(&'static str, String)> {
@@ -37,6 +46,8 @@ pub fn defaults() -> Vec<(&'static str, String)> {
             keys::SECTIONS,
             r#"{"search":true,"latest":true,"language":true}"#.to_string(),
         ),
+        (keys::RICH_MENU_ENABLED, "1".to_string()),
+        (keys::BRANDING_ENABLED, "1".to_string()),
     ]
 }
 

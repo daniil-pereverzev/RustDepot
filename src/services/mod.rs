@@ -1,11 +1,13 @@
 //! Services: business rules and transactions. No Telegram types, no HTML.
 
 pub mod admins;
+pub mod assets;
 pub mod audit;
 pub mod catalog;
 pub mod categories;
 pub mod dialogs;
 pub mod emoji;
+pub mod localization;
 pub mod materials;
 pub mod settings;
 pub mod stats;

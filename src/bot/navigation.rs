@@ -1,56 +1,140 @@
-//! THE navigation system (single system, AGENTS.md §5.4):
 //! edit-or-send message helpers, callback answering, file delivery and
-//! telegram error mapping (stale messages, flood limits, emoji fallback).
+//! telegram error mapping (stale messages, flood limits, emoji/rich fallback).
 
 use std::time::Duration;
 
-use telers::Bot;
 use telers::errors::{SessionErrorKind, TelegramErrorKind};
 use telers::methods::{
-    AnswerCallbackQuery, EditMessageCaption, EditMessageMedia, EditMessageText, SendDocument,
-    SendMessage, SendPhoto,
+    AnswerCallbackQuery, EditMessageMedia, EditMessageText, SendDocument, SendMessage, SendPhoto,
+    SendRichMessage,
 };
-use telers::types::{InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, ReplyMarkup};
+use telers::types::{
+    InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, InputRichMessage, Message,
+    ReplyMarkup, RichBlock,
+};
+use telers::{Bot, Either};
 
 use crate::bot::app_state::AppState;
+use crate::bot::branding::{BrandAsset, PhotoSource};
+use crate::bot::rendering::rich;
+use crate::services;
 
 /// Where a view should be displayed.
 #[derive(Debug, Clone, Copy)]
 pub enum Target {
     /// Send a new message.
     New,
-    /// Edit the text of an existing message.
+    /// Edit the text of an existing classic text message.
     EditText(i64),
-    /// The callback message is a photo message. A photo view swaps banner,
-    /// caption and buttons in one message via editMessageMedia; a text view
-    /// edits only the caption (photo stays).
+    /// Edit a rich message through `EditMessageText::rich_message`.
+    EditRich(i64),
+    /// The callback message is a classic photo message.
     EditCaption(i64),
 }
 
-/// A renderable view: text + optional keyboard + optional photo.
+/// A renderable view: text + optional keyboard + optional photo. `rich_enabled`
+/// marks user-facing views that may use the rich payload adapter; classic
+/// admin/dialog views keep the established representation.
+#[derive(Clone)]
 pub struct View {
     pub text: String,
     pub markup: Option<InlineKeyboardMarkup>,
-    pub photo: Option<String>,
+    pub photo: Option<PhotoSource>,
+    pub rich_enabled: bool,
+    pub rich_footer: bool,
+    /// HTML appended only by classic send/edit fallbacks.
+    pub classic_footer: Option<String>,
+    pub locale: String,
 }
 
 impl View {
-    pub fn text(text: String, markup: Option<InlineKeyboardMarkup>) -> Self {
+    fn new(text: String, markup: Option<InlineKeyboardMarkup>) -> Self {
         Self {
             text,
             markup,
             photo: None,
+            rich_enabled: false,
+            rich_footer: false,
+            classic_footer: None,
+            locale: "en".to_string(),
         }
     }
 
+    pub fn text(text: String, markup: Option<InlineKeyboardMarkup>) -> Self {
+        Self::new(text, markup)
+    }
+
     pub fn photo(file_id: String, caption: String, markup: Option<InlineKeyboardMarkup>) -> Self {
+        let mut view = Self::new(caption, markup);
+        view.photo = Some(PhotoSource::FileId(file_id));
+        view
+    }
+
+    pub fn user_text(text: String, markup: Option<InlineKeyboardMarkup>, locale: &str) -> Self {
+        let mut view = Self::new(text, markup);
+        view.rich_enabled = true;
+        view.locale = locale.to_string();
+        view
+    }
+
+    pub fn user_photo(
+        file_id: String,
+        caption: String,
+        markup: Option<InlineKeyboardMarkup>,
+        locale: &str,
+    ) -> Self {
+        let mut view = Self::user_text(caption, markup, locale);
+        view.photo = Some(PhotoSource::FileId(file_id));
+        view
+    }
+
+    pub fn user_asset(
+        asset: &'static BrandAsset,
+        caption: String,
+        markup: Option<InlineKeyboardMarkup>,
+        locale: &str,
+    ) -> Self {
+        let mut view = Self::user_text(caption, markup, locale);
+        view.photo = Some(PhotoSource::Bundled(asset));
+        view
+    }
+
+    pub fn with_rich_footer(mut self) -> Self {
+        self.rich_footer = true;
+        self
+    }
+
+    pub fn with_classic_footer(mut self, footer: Option<String>) -> Self {
+        self.classic_footer = footer;
+        self
+    }
+}
+
+#[derive(Debug)]
+struct AttemptError {
+    source: SessionErrorKind,
+    rich_attempt: bool,
+}
+
+impl AttemptError {
+    fn classic(source: SessionErrorKind) -> Self {
         Self {
-            text: caption,
-            markup,
-            photo: Some(file_id),
+            source,
+            rich_attempt: false,
+        }
+    }
+
+    fn rich(source: SessionErrorKind) -> Self {
+        Self {
+            source,
+            rich_attempt: true,
         }
     }
 }
+
+// Only the photo id crosses navigation await points. Keeping the full Telegram
+// `Message` enum in this future needlessly enlarges every handler future.
+type AttemptResult = Result<Option<String>, AttemptError>;
 
 /// Extract the telegram error description, when present.
 pub fn telegram_message(err: &SessionErrorKind) -> Option<&str> {
@@ -81,7 +165,6 @@ pub fn is_edit_impossible(err: &SessionErrorKind) -> bool {
                 "there is no text in the message",
                 "message not found",
                 "MESSAGE_ID_INVALID",
-                "message to edit not found",
             ]
             .iter()
             .any(|needle| m.contains(needle))
@@ -96,6 +179,24 @@ pub fn is_emoji_error(err: &SessionErrorKind) -> bool {
         .unwrap_or(false)
 }
 
+/// Telegram rejected a stored file reference. Bundled assets can recover by
+/// evicting the cached id and uploading the embedded bytes again.
+pub fn is_file_reference_error(err: &SessionErrorKind) -> bool {
+    telegram_message(err)
+        .map(|message| {
+            let message = message.to_ascii_lowercase();
+            [
+                "wrong file identifier",
+                "wrong file id",
+                "invalid file id",
+                "invalid fileidentifier",
+            ]
+            .iter()
+            .any(|needle| message.contains(needle))
+        })
+        .unwrap_or(false)
+}
+
 pub fn retry_after_secs(err: &SessionErrorKind) -> Option<i64> {
     match err {
         SessionErrorKind::Telegram(TelegramErrorKind::RetryAfter { retry_after, .. }) => {
@@ -105,7 +206,7 @@ pub fn retry_after_secs(err: &SessionErrorKind) -> Option<i64> {
     }
 }
 
-/// Remove custom emoji ids from a keyboard (plain-button fallback).
+/// Remove custom emoji ids from a classic keyboard (plain-button fallback).
 pub fn strip_icons(markup: InlineKeyboardMarkup) -> InlineKeyboardMarkup {
     let rows: Vec<Vec<telers::types::InlineKeyboardButton>> = markup
         .inline_keyboard
@@ -123,105 +224,301 @@ pub fn strip_icons(markup: InlineKeyboardMarkup) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(rows)
 }
 
+/// Re-apply the process-wide icon fallback immediately before every attempt.
+/// This closes races with another request disabling icons during an await.
+fn apply_icon_fallback(app: &AppState, view: &mut View) {
+    if !app.icons_enabled() {
+        view.markup = view.markup.take().map(strip_icons);
+    }
+}
+
+fn markup_has_icons(markup: &Option<InlineKeyboardMarkup>) -> bool {
+    markup.as_ref().is_some_and(|markup| {
+        markup
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .any(|button| button.icon_custom_emoji_id.is_some())
+    })
+}
+
 fn reply_markup(markup: &Option<InlineKeyboardMarkup>) -> Option<ReplyMarkup> {
     markup.clone().map(ReplyMarkup::InlineKeyboardMarkup)
 }
 
-async fn send_new(bot: &Bot, chat_id: i64, view: &View) -> Result<(), SessionErrorKind> {
+const CLASSIC_TEXT_LIMIT: usize = 4_096;
+const CLASSIC_CAPTION_LIMIT: usize = 1_024;
+
+fn text_too_long(limit: usize) -> SessionErrorKind {
+    SessionErrorKind::Telegram(TelegramErrorKind::BadRequest {
+        message: format!("rendered content exceeds Telegram's {limit} UTF-16 code-unit limit")
+            .into(),
+    })
+}
+
+/// Build classic HTML and reject over-limit content before sending it.
+/// Counting the raw HTML is conservative: tags/entities only make the parsed
+/// Telegram text shorter. UTF-16 units also count emoji conservatively.
+fn classic_text(view: &View, limit: usize) -> Result<String, SessionErrorKind> {
+    let text = match &view.classic_footer {
+        Some(footer) if !footer.trim().is_empty() => {
+            format!("{}\n\n{footer}", view.text)
+        }
+        _ => view.text.clone(),
+    };
+    if text.encode_utf16().count() > limit {
+        Err(text_too_long(limit))
+    } else {
+        Ok(text)
+    }
+}
+
+fn either_photo_file_id(value: Either<Message, bool>) -> Option<String> {
+    match value {
+        Either::Left(message) => message_photo_file_id(&message),
+        Either::Right(_) => None,
+    }
+}
+
+fn bundled_asset(view: &View) -> Option<&'static BrandAsset> {
+    match &view.photo {
+        Some(PhotoSource::Bundled(asset)) => Some(*asset),
+        _ => None,
+    }
+}
+
+fn asset_cache_key(app: &AppState, asset: &BrandAsset) -> String {
+    asset.cache_key_for(app.config.bot_id())
+}
+
+/// Replace a bundled photo with its bot-scoped cached Telegram file id when
+/// available. The caller retains the original view for stale-id embedded retry.
+async fn prepare_view(app: &AppState, view: &View) -> View {
+    let mut prepared = view.clone();
+    let Some(asset) = bundled_asset(&prepared) else {
+        return prepared;
+    };
+    match services::assets::cached_file_id(&app.pool, &asset_cache_key(app, asset)).await {
+        Ok(Some(file_id)) => prepared.photo = Some(PhotoSource::FileId(file_id)),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(%err, asset = asset.key, "failed to read asset file_id cache"),
+    }
+    prepared
+}
+
+fn message_photo_file_id(message: &Message) -> Option<String> {
+    match message {
+        Message::Photo(message) => message
+            .photo
+            .iter()
+            .max_by_key(|photo| photo.width.saturating_mul(photo.height))
+            .map(|photo| photo.file_id.to_string()),
+        Message::RichMessage(message) => {
+            message
+                .rich_message
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    RichBlock::Photo(photo) => photo
+                        .photo
+                        .iter()
+                        .max_by_key(|size| size.width.saturating_mul(size.height))
+                        .map(|size| size.file_id.to_string()),
+                    _ => None,
+                })
+        }
+        _ => None,
+    }
+}
+
+async fn cache_response(app: &AppState, view: &View, file_id: Option<String>) {
+    let Some(asset) = bundled_asset(view) else {
+        return;
+    };
+    let Some(file_id) = file_id else {
+        tracing::warn!(
+            asset = asset.key,
+            "telegram response contained no photo file_id"
+        );
+        return;
+    };
+    if let Err(err) =
+        services::assets::store_file_id(&app.pool, &asset_cache_key(app, asset), &file_id).await
+    {
+        tracing::warn!(%err, asset = asset.key, "failed to cache asset file_id");
+    }
+}
+
+async fn build_rich_message(app: &AppState, view: &View) -> Option<InputRichMessage> {
+    if !view.rich_enabled || !app.rich_messages_enabled() {
+        return None;
+    }
+    let settings = match services::settings::view(&app.pool).await {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::warn!(%err, "failed to load rich-message settings; using classic view");
+            return None;
+        }
+    };
+    if !settings.rich_menu_enabled {
+        return None;
+    }
+    rich::build_message(
+        &view.text,
+        view.markup.as_ref(),
+        view.photo.as_ref(),
+        view.rich_footer,
+        app.locales.as_ref(),
+        &view.locale,
+        app.icons_enabled(),
+    )
+}
+
+async fn send_classic_new(bot: &Bot, chat_id: i64, view: &View) -> AttemptResult {
     match &view.photo {
         Some(photo) => {
-            bot.send(
-                SendPhoto::new(InputFile::id(photo.clone()))
-                    .chat_id(chat_id)
-                    .caption(view.text.clone())
-                    .parse_mode("HTML")
-                    .reply_markup_option(reply_markup(&view.markup)),
-            )
-            .await?;
+            let caption =
+                classic_text(view, CLASSIC_CAPTION_LIMIT).map_err(AttemptError::classic)?;
+            let message = bot
+                .send(
+                    SendPhoto::new(photo.input_file())
+                        .chat_id(chat_id)
+                        .caption(caption)
+                        .parse_mode("HTML")
+                        .reply_markup_option(reply_markup(&view.markup)),
+                )
+                .await
+                .map_err(AttemptError::classic)?;
+            Ok(message_photo_file_id(&message))
         }
         None => {
+            let text = classic_text(view, CLASSIC_TEXT_LIMIT).map_err(AttemptError::classic)?;
             bot.send(
-                SendMessage::new(view.text.clone())
+                SendMessage::new(text)
                     .chat_id(chat_id)
                     .parse_mode("HTML")
                     .reply_markup_option(reply_markup(&view.markup)),
             )
-            .await?;
+            .await
+            .map_err(AttemptError::classic)?;
+            Ok(None)
         }
     }
-    Ok(())
+}
+
+async fn send_rich_new(bot: &Bot, chat_id: i64, rich_message: InputRichMessage) -> AttemptResult {
+    let message = bot
+        .send(SendRichMessage::new(rich_message).chat_id(chat_id))
+        .await
+        .map_err(AttemptError::rich)?;
+    Ok(message_photo_file_id(&message))
+}
+
+async fn send_new(
+    bot: &Bot,
+    chat_id: i64,
+    view: &View,
+    rich_message: Option<InputRichMessage>,
+) -> AttemptResult {
+    match rich_message {
+        Some(rich_message) => send_rich_new(bot, chat_id, rich_message).await,
+        None => send_classic_new(bot, chat_id, view).await,
+    }
 }
 
 async fn try_send(
+    app: &AppState,
     bot: &Bot,
     chat_id: i64,
     target: Target,
+    allow_rich: bool,
     view: &View,
-) -> Result<(), SessionErrorKind> {
+) -> AttemptResult {
+    let rich_message = if allow_rich {
+        build_rich_message(app, view).await
+    } else {
+        None
+    };
     match target {
-        Target::New => send_new(bot, chat_id, view).await,
-        Target::EditText(message_id) => {
-            if view.photo.is_some() {
-                // A text message cannot be edited into a media message;
-                // deliver the banner screen as a new message instead.
-                return send_new(bot, chat_id, view).await;
-            }
-            bot.send(
-                EditMessageText::new()
-                    .chat_id(chat_id)
-                    .message_id(message_id)
-                    .text(view.text.clone())
-                    .parse_mode("HTML")
-                    .reply_markup_option(view.markup.clone()),
-            )
-            .await?;
-            Ok(())
-        }
-        Target::EditCaption(message_id) => {
-            match &view.photo {
-                // Photo message + photo view: swap banner, caption and
-                // buttons in ONE message via editMessageMedia. This is what
-                // makes category-to-category navigation (and "back")
-                // single-message.
-                Some(photo) => {
-                    let media = InputMedia::Photo(
-                        InputMediaPhoto::new(InputFile::id(photo.clone()))
-                            .caption(view.text.clone())
-                            .parse_mode("HTML"),
-                    );
-                    bot.send(
-                        EditMessageMedia::new(media)
+        Target::New => send_new(bot, chat_id, view, rich_message).await,
+        Target::EditRich(message_id) => match rich_message {
+            Some(rich_message) => {
+                let response = bot
+                    .send(
+                        EditMessageText::new()
                             .chat_id(chat_id)
                             .message_id(message_id)
-                            .reply_markup_option(view.markup.clone()),
+                            .rich_message(rich_message),
                     )
-                    .await?;
-                }
-                // Photo message + text view: keep the photo, replace the
-                // caption and buttons (existing behavior).
-                None => {
-                    bot.send(
-                        EditMessageCaption::new()
+                    .await
+                    .map_err(AttemptError::rich)?;
+                Ok(either_photo_file_id(response))
+            }
+            // Rich -> classic conversion is not documented; make the mode
+            // transition explicit with one new classic message.
+            None => send_classic_new(bot, chat_id, view).await,
+        },
+        Target::EditText(message_id) => match rich_message {
+            // Classic text/photo -> rich conversion is likewise explicit.
+            Some(rich_message) => send_rich_new(bot, chat_id, rich_message).await,
+            None if view.photo.is_some() => send_classic_new(bot, chat_id, view).await,
+            None => {
+                let text = classic_text(view, CLASSIC_TEXT_LIMIT).map_err(AttemptError::classic)?;
+                let response = bot
+                    .send(
+                        EditMessageText::new()
                             .chat_id(chat_id)
                             .message_id(message_id)
-                            .caption(view.text.clone())
+                            .text(text)
                             .parse_mode("HTML")
                             .reply_markup_option(view.markup.clone()),
                     )
-                    .await?;
-                }
+                    .await
+                    .map_err(AttemptError::classic)?;
+                Ok(either_photo_file_id(response))
             }
-            Ok(())
-        }
+        },
+        Target::EditCaption(message_id) => match rich_message {
+            Some(rich_message) => send_rich_new(bot, chat_id, rich_message).await,
+            None => match &view.photo {
+                Some(photo) => {
+                    let caption =
+                        classic_text(view, CLASSIC_CAPTION_LIMIT).map_err(AttemptError::classic)?;
+                    let media = InputMedia::Photo(
+                        InputMediaPhoto::new(photo.input_file())
+                            .caption(caption)
+                            .parse_mode("HTML"),
+                    );
+                    let response = bot
+                        .send(
+                            EditMessageMedia::new(media)
+                                .chat_id(chat_id)
+                                .message_id(message_id)
+                                .reply_markup_option(view.markup.clone()),
+                        )
+                        .await
+                        .map_err(AttemptError::classic)?;
+                    Ok(either_photo_file_id(response))
+                }
+                // Telegram cannot remove existing media through
+                // editMessageCaption. Send one text message instead of leaving
+                // a stale category banner attached to a text-only destination.
+                None => send_classic_new(bot, chat_id, view).await,
+            },
+        },
     }
 }
 
 /// Show a view, applying the navigation rules:
 /// - "message is not modified" is success;
-/// - custom-emoji rejections disable icons process-wide and retry once with
-///   plain buttons;
+/// - custom-emoji rejections disable icons and retry once without them;
+/// - a rejected rich request disables rich mode for this process and retries
+///   through the classic representation;
+/// - rich/classic message-type transitions explicitly send one new message;
 /// - uneditable messages fall back to a new message;
-/// - RetryAfter is respected with one bounded retry.
+/// - a stale cached file id is evicted and retried once with embedded bytes;
+/// - RetryAfter is respected with one bounded retry, without holding the
+///   per-asset upload lock during backoff.
 pub async fn show(
     app: &AppState,
     bot: &Bot,
@@ -229,33 +526,76 @@ pub async fn show(
     target: Target,
     view: View,
 ) -> Result<(), SessionErrorKind> {
-    match try_send(bot, chat_id, target, &view).await {
-        Ok(()) => Ok(()),
-        Err(err) if is_not_modified(&err) => Ok(()),
-        Err(err) if is_emoji_error(&err) && app.icons_enabled() => {
-            app.disable_icons();
-            let stripped = View {
-                text: view.text,
-                markup: view.markup.map(strip_icons),
-                photo: view.photo,
-            };
-            match try_send(bot, chat_id, target, &stripped).await {
-                Ok(()) => Ok(()),
-                Err(e) if is_not_modified(&e) => Ok(()),
-                Err(e) => Err(e),
+    let source_view = view;
+    let asset = bundled_asset(&source_view);
+    let upload_lock = asset.map(|asset| app.asset_upload_lock(asset.key));
+    // Serialize only the same asset. The original view is retained so a stale
+    // cached id never destroys the ability to upload the embedded bytes.
+    let mut upload_guard = match &upload_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let mut view = prepare_view(app, &source_view).await;
+    let mut target = target;
+    let mut allow_rich = view.rich_enabled && app.rich_messages_enabled();
+    let mut flood_retried = false;
+    let mut file_id_retried = false;
+    loop {
+        apply_icon_fallback(app, &mut view);
+        match try_send(app, bot, chat_id, target, allow_rich, &view).await {
+            Ok(file_id) => {
+                cache_response(app, &view, file_id).await;
+                return Ok(());
             }
-        }
-        Err(err) if is_edit_impossible(&err) && !matches!(target, Target::New) => {
-            send_new(bot, chat_id, &view).await
-        }
-        Err(err) => match retry_after_secs(&err) {
-            Some(secs) => {
+            Err(err) if is_not_modified(&err.source) => return Ok(()),
+            Err(err)
+                if is_file_reference_error(&err.source)
+                    && asset.is_some()
+                    && !file_id_retried
+                    && matches!(&view.photo, Some(PhotoSource::FileId(_))) =>
+            {
+                let asset = asset.expect("checked above");
+                let key = asset_cache_key(app, asset);
+                if let Err(evict_err) = services::assets::evict_file_id(&app.pool, &key).await {
+                    tracing::warn!(%evict_err, asset = asset.key, "failed to evict stale file_id");
+                }
+                view = source_view.clone();
+                file_id_retried = true;
+            }
+            Err(err) if is_emoji_error(&err.source) && markup_has_icons(&view.markup) => {
+                // Another request may already have disabled the global flag
+                // while this request was in flight. The presence of icon ids in
+                // this payload, not that flag, determines whether a plain retry
+                // is still needed and bounds the retry to one stripped payload.
+                app.disable_icons();
+                apply_icon_fallback(app, &mut view);
+            }
+            Err(err) if is_edit_impossible(&err.source) && !matches!(target, Target::New) => {
+                target = Target::New;
+            }
+            Err(err) if retry_after_secs(&err.source).is_some() => {
+                if flood_retried {
+                    return Err(err.source);
+                }
+                flood_retried = true;
+                let secs = retry_after_secs(&err.source).unwrap_or(1);
                 tracing::warn!(secs, "telegram flood limit; waiting before retry");
+                drop(upload_guard.take());
                 tokio::time::sleep(Duration::from_secs(secs.max(1) as u64 + 1)).await;
-                try_send(bot, chat_id, target, &view).await
+                if let Some(lock) = &upload_lock {
+                    upload_guard = Some(lock.lock().await);
+                }
+                // Another same-asset request may have populated the cache while
+                // this one was sleeping, so resolve the photo source again.
+                view = prepare_view(app, &source_view).await;
             }
-            None => Err(err),
-        },
+            Err(err) if err.rich_attempt && allow_rich => {
+                tracing::warn!(error = %err.source, "rich request failed; using classic fallback");
+                app.disable_rich_messages();
+                allow_rich = false;
+            }
+            Err(err) => return Err(err.source),
+        }
     }
 }
 
@@ -324,6 +664,37 @@ mod tests {
         )));
         assert!(!is_not_modified(&bad_request("chat not found")));
         assert!(!is_edit_impossible(&bad_request("chat not found")));
+        assert!(is_file_reference_error(&bad_request(
+            "Bad Request: wrong file identifier/HTTP URL specified"
+        )));
+        assert!(!is_file_reference_error(&bad_request("chat not found")));
+    }
+
+    #[test]
+    fn classic_length_limits_are_checked_before_sending() {
+        let caption = View::text("x".repeat(CLASSIC_CAPTION_LIMIT), None);
+        assert!(classic_text(&caption, CLASSIC_CAPTION_LIMIT).is_ok());
+        let too_long_caption = View::text("x".repeat(CLASSIC_CAPTION_LIMIT + 1), None);
+        assert!(classic_text(&too_long_caption, CLASSIC_CAPTION_LIMIT).is_err());
+
+        let text = View::text("x".repeat(CLASSIC_TEXT_LIMIT), None);
+        assert!(classic_text(&text, CLASSIC_TEXT_LIMIT).is_ok());
+        let too_long_text = View::text("x".repeat(CLASSIC_TEXT_LIMIT + 1), None);
+        assert!(classic_text(&too_long_text, CLASSIC_TEXT_LIMIT).is_err());
+
+        // Telegram counts UTF-16 units conservatively here: one crab emoji is
+        // two units, not one Rust `char`.
+        let emoji = View::text("🦀".repeat(CLASSIC_CAPTION_LIMIT / 2), None);
+        assert!(classic_text(&emoji, CLASSIC_CAPTION_LIMIT).is_ok());
+        let too_many_emoji = View::text("🦀".repeat(CLASSIC_CAPTION_LIMIT / 2 + 1), None);
+        assert!(classic_text(&too_many_emoji, CLASSIC_CAPTION_LIMIT).is_err());
+
+        let with_footer =
+            View::text("x".repeat(1_000), None).with_classic_footer(Some("y".repeat(30)));
+        assert!(
+            classic_text(&with_footer, CLASSIC_CAPTION_LIMIT).is_err(),
+            "the footer counts toward the caption limit"
+        );
     }
 
     #[test]

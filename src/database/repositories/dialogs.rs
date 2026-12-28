@@ -45,4 +45,23 @@ impl DialogRepo {
             .await?;
         Ok(())
     }
+
+    /// Delete only the exact record that was inspected by the caller. If a
+    /// newer dialog replaced it in the meantime, this is a no-op.
+    pub async fn clear_if_unchanged(
+        conn: &mut SqliteConnection,
+        user_id: i64,
+        state: &str,
+        data: &str,
+    ) -> Result<bool> {
+        let deleted =
+            sqlx::query("DELETE FROM dialogs WHERE user_id = ?1 AND state = ?2 AND data = ?3")
+                .bind(user_id)
+                .bind(state)
+                .bind(data)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+        Ok(deleted > 0)
+    }
 }

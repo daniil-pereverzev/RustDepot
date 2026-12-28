@@ -38,6 +38,14 @@ impl SettingsRepo {
         Ok(())
     }
 
+    pub async fn delete(conn: &mut SqliteConnection, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM settings WHERE key = ?1")
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     pub async fn all(conn: &mut SqliteConnection) -> Result<HashMap<String, String>> {
         let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings")
             .fetch_all(&mut *conn)

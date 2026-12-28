@@ -2,6 +2,8 @@
 //! All inline keyboards are built here. Custom emoji icons and colored button
 //! styles are applied only here, with a plain fallback when icons are disabled.
 
+mod localization;
+
 use telers::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use telers::utils::keyboard::InlineKeyboardBuilder;
 
@@ -962,10 +964,7 @@ impl<'a> Kb<'a> {
             ),
             cb("a_set", &["bot_name"]),
         )]);
-        builder = builder.row([self.plain(
-            self.r.t("admin.edit_description"),
-            cb("a_set", &["bot_description"]),
-        )]);
+        builder = builder.row([self.plain(self.r.t("admin.localization"), cb("a_loc", &[]))]);
         builder = builder.row([self.plain(
             self.r.tf(
                 "admin.set_page_size",
@@ -990,6 +989,14 @@ impl<'a> Kb<'a> {
             };
             format!("{} ({mark})", self.r.t(key))
         };
+        builder = builder.row([self.plain(
+            section_label("admin.rich_menu", settings.rich_menu_enabled),
+            cb("a_toggle", &["rich"]),
+        )]);
+        builder = builder.row([self.plain(
+            section_label("admin.branding", settings.branding_enabled),
+            cb("a_toggle", &["branding"]),
+        )]);
         builder = builder.row([self.plain(
             section_label("admin.section_search", settings.sections.search),
             cb("a_section", &["search"]),
@@ -1037,13 +1044,14 @@ mod tests {
     fn settings() -> SettingsView {
         SettingsView {
             bot_name: "RustDepot".into(),
-            bot_description: "Files".into(),
             banner_file_id: None,
             banner_kind: "photo".into(),
             default_locale: "en".into(),
             page_size: 8,
             emoji_pack: None,
             sections: Sections::default(),
+            rich_menu_enabled: true,
+            branding_enabled: true,
         }
     }
 

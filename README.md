@@ -35,6 +35,14 @@
 
 Telegram delivers the files. SQLite keeps the catalog, settings and file references on your server. The bot uses outbound HTTPS only. You can run it without a domain or an open inbound port.
 
+## Rich menu, branding, and languages
+
+The main menu supports Telegram Rich Messages: an embedded PromptDepot banner, localized greeting, two-column category buttons with custom emoji, built-in rich button rows, and a real footer block with clickable hosting/developer/project links. Navigation edits the same rich message, including banner changes. Standard category artwork is embedded in the executable, so prebuilt binaries do not need an `assets` directory.
+
+Greetings and footers are configured independently for **English, Українська, and Русский** in `/admin` → **Settings** → **Localization**, with preview, enable/disable, and confirmed restore-default actions. Rich messages and standard branding can also be disabled globally. Unsupported clients or rejected rich requests use the established classic interface automatically.
+
+Rich blocks require **Telegram Bot API 10.2+** and rich buttons **10.3+**. Mock HTTP tests verify request serialization and fallback, but actual client rendering still requires a manual check with a real bot token and a supporting Telegram client; no live-client compatibility is claimed here.
+
 ## Quick start
 
 Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot`. Have your own numeric Telegram user ID handy for `OWNER_ID`.

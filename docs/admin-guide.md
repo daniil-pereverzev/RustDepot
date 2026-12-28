@@ -55,7 +55,7 @@ Open **Categories**. Each category shows: ID, parent, position, hidden flag, chi
 - **Up / Down** — reorder among siblings (positions are normalized to 10, 20, 30, …).
 - **Hide / Show** — hidden categories disappear from user navigation; materials linked only to hidden categories become invisible (visibility is re-checked on every access).
 - **Icon** — assign a custom emoji from the registry (see [custom-emoji.md](custom-emoji.md)). The picker shows a five-per-row grid; every button carries the real `icon_custom_emoji_id` plus a short caption (the admin label, or the registry number `#N` when unlabeled, so entries sharing a fallback Unicode emoji stay distinguishable). Instead of the grid you can also **send the custom emoji itself into the chat** — Telegram authenticates the id in the message entity, so it is assigned immediately (and registered in the registry if its pack was never imported).
-- **Set/Replace banner** — upload a photo that becomes this category's banner (stored as a Telegram `file_id`). **Clear banner** removes it. While browsing, the banner, caption and buttons swap inside one message via `editMessageMedia`; **Back** restores the previous screen the same way. Categories without their own banner use the instance-wide banner from Settings.
+- **Set/Replace banner** — upload a photo that becomes this category's banner (stored as a Telegram `file_id`). **Clear banner** removes it. Priority is: category upload → matching embedded standard category artwork (when enabled) → instance-wide upload → text only. Rich navigation changes photo, text, buttons, and footer in one message with `EditMessageText::rich_message`; classic photo→photo navigation uses `editMessageMedia`. **Back** restores the previous screen. Classic photo→text navigation sends one new text message rather than leaving the old banner attached.
 - **Delete** — shows a confirmation with the impact: "Children: N, material links: M. Materials are NOT deleted; children move up one level." On confirm, child categories are re-parented to the deleted category's parent and the material links are removed. **Materials themselves are never deleted by category deletion.**
 
 Nesting depth is arbitrary.
@@ -84,11 +84,21 @@ Open **Administrators**. The owner is listed separately with a crown.
 Open **Settings**:
 
 - **Bot name** — 1–100 characters; shown in the main menu heading.
-- **Description** — up to 500 characters; shown in the main menu.
-- **Banner** — upload a photo to use as the main-menu banner (sent with `/start`), or clear it. The banner is stored as a Telegram `file_id`, so it is bound to this bot instance.
-- **Default locale** — `en`, `uk`, or `ru`; used for users who have not chosen a language and for seeded content names.
-- **Page size** — items per page in lists, 1–50 (default 8).
+- **Localization** — configure the greeting and footer independently for **EN**, **UK**, and **RU**. Each language has its own edit, preview, enable/disable, and confirmed restore-default actions. Footer labels, link names, and HTTP(S) URLs are editable separately. Changing a user's language automatically selects that language's greeting and footer. Back or another localization navigation action cancels a pending free-input edit, so unrelated text cannot overwrite an older value.
+- **Rich messages** — enable or disable the rich main-menu representation globally. Rich mode uses block photos, built-in button rows, and a real footer block. If Telegram rejects a rich request, the bot falls back to classic messages for the rest of the process; the persistent setting is not silently rewritten.
+- **Standard banners** — enable or disable the embedded PromptDepot/category artwork globally. Admin-uploaded banners still take priority. Embedded PNGs are part of the executable, so a prebuilt binary needs no asset directory.
+- **Banner** — upload a photo to use as the instance-wide fallback banner, or clear it. The banner is stored as a Telegram `file_id`, so it is bound to this bot instance.
+- **Default locale** — `en`, `uk`, or `ru`; used for users who have not chosen a language and for seeded content names. Accepted aliases are normalized to these canonical codes.
+- **Page size** — items per page in lists, 1–50 (default 8). The main menu keeps its own two-column layout and pagination rules.
 - **User sections** — toggle the Search, Latest, and Language buttons in the user main menu independently.
+
+### Localization formatting and delivery limits
+
+Greetings support the same safe formatting subset in rich and classic modes: bold, code, validated HTTP(S) links, and supported blockquotes. Use `&amp;` for an ampersand in formatted text. Unsupported tags/entities (including `&nbsp;`), malformed ports, empty hosts, invalid IP literals, and nested links are rejected. Link names cannot contain their own anchor because the footer supplies the outer link. At startup, surrounding whitespace in legacy URL rows is removed in both SQLite and memory; invalid stored values are ignored in favor of the embedded defaults.
+
+Classic delivery rejects content **before contacting Telegram** when its conservative raw-HTML UTF-16 length exceeds 4,096 units for a text message or 1,024 units for a photo caption; the appended classic footer counts toward that limit. Shorten over-limit admin content rather than expecting Telegram to accept it. Rich and classic mode transitions, and classic photo→text transitions, explicitly send one new message because Telegram does not document a safe in-place conversion for every case.
+
+Default footer links are **Foxter** (`https://foxter.net`), **pereverzev** (`https://t.me/Zil6n`), and **RustDepot** (the project repository). They can be changed or disabled per language. Restoring defaults is destructive and requires confirmation; footer reset is transactional and does not reset the greeting.
 
 ## Statistics
 

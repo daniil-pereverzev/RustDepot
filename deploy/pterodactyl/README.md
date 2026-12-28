@@ -31,6 +31,12 @@ These sources were used for format and lifecycle research. No third-party script
 5. Run the panel installation action and inspect its console output. A successful installation verifies the tarball with `sha256sum -c`, installs `rustdepot`, and records the actual release tag in `.rustdepot-version`.
 6. Start the server. With the default `AUTO_UPDATE=1` and `APP_VERSION=latest`, startup resolves the latest stable tag and ensures that tag is installed before launching the bot.
 
+### Application assets and Telegram compatibility
+
+Standard PromptDepot/category banners are embedded in the release executable. You do **not** need to upload `assets/`, `docs/assets/`, or any other artwork directory to the server. Both Linux release archives also contain the MIT `LICENSE`; the installer intentionally extracts only the `rustdepot` executable and leaves the data directory untouched.
+
+Rich Messages use Bot API **10.2** blocks and **10.3** rich buttons. A supporting bot account/client is required for that representation; otherwise the bot uses its classic interface. Localization overrides, embedded-artwork cache entries, and settings remain in `DATA_DIR`. Embedded-artwork cache keys include the numeric bot id, so restoring under another bot does not reuse the old bot's cached ids—the standard artwork is uploaded lazily again. Admin-uploaded material files and banners still require manual re-upload under a different bot.
+
 The installation container is `debian:bookworm-slim`; missing utilities are installed there with `apt-get`. Packages installed in a temporary installation container do **not** persist into the runtime container. For that reason, the runtime images are Yolks images whose Dockerfiles provide Bash, curl, tar, CA certificates, and a glibc userland; the Debian base provides gzip and coreutils (`sha256sum`).
 
 An operator can inspect the selected runtime image directly on a Docker host:
@@ -263,6 +269,8 @@ An operator must manually verify at least all of the following before production
 - [ ] Installation on a real panel completes on ARM64; separately test on real ARM64 hardware rather than relying only on emulation.
 - [ ] The selected Yolks runtime image actually contains Bash, curl, tar, gzip, and `sha256sum`, and the glibc-linked binary starts on both Debian and Ubuntu choices.
 - [ ] The bot starts with a real test token and communicates with Telegram using long polling without any inbound application port.
+- [ ] With a supporting Telegram client, verify actual Rich Message rendering: embedded banner upload, two-column rich buttons, custom emoji, localized greeting/footer links, language switching, and same-message banner edits. Verify classic fallback separately; mock HTTP tests do not prove client rendering.
+- [ ] Deliberately invalidate a cached embedded-banner `file_id` and verify eviction plus embedded-byte retry; restore a DB copy under a different bot and verify that foreign cache entries are not reused.
 - [ ] Stop through the panel delivers SIGTERM to the bot (not merely to a wrapper), allows graceful shutdown, and does not require a forced kill.
 - [ ] Restart preserves the catalog and settings in `DATA_DIR`.
 - [ ] `AUTO_UPDATE=0` performs no network request and starts the existing binary; a missing binary produces the documented error.

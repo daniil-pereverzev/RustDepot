@@ -24,7 +24,7 @@ service is allowed.
 |---|---|---|
 | Language | Rust, edition 2024, rust-version 1.94 | stable toolchain |
 | Async runtime | Tokio (multi-thread) | |
-| Telegram framework | `telers` `=1.0.0-beta.13` (pinned), features `rustls-tls`, `serde`, `signal` | chosen per project preference; verified to support `icon_custom_emoji_id`, button `style` (colored buttons), `getStickerSet`, long polling, typed callback data. Beta status is a known risk: version is pinned exactly and `Cargo.lock` is committed. |
+| Telegram framework | `telers` `=1.0.0-beta.13` (pinned), features `rustls-tls`, `serde`, `signal`; `telers-types`/`telers-methods` 10.5.1 | verified in source/tests for `icon_custom_emoji_id`, button `style`, `getStickerSet`, long polling, typed callback data, and Rich Messages (`SendRichMessage`, block photos/buttons/footer, `EditMessageText::rich_message`). Rich blocks require Bot API 10.2 and rich buttons 10.3; real-client behavior remains a manual live check. Beta status is a known risk: versions are pinned exactly and `Cargo.lock` is committed. |
 | Database | SQLite via `sqlx` 0.9 (`sqlite` feature = bundled SQLite), WAL, foreign keys ON | runtime-checked queries (`sqlx::query*` + `FromRow`), NOT compile-time macros that need `DATABASE_URL`; dynamic SQL strings are wrapped in `AssertSqlSafe` only after a documented constant-fragment audit |
 | Serialization | serde / serde_json | |
 | Logging | tracing + tracing-subscriber (env-filter) | never log the bot token |
@@ -65,22 +65,34 @@ src/
     mod.rs                pool creation (WAL, busy_timeout, foreign_keys),
                           migrate!, idempotent seed
     repositories/         one file per aggregate; SQL only
-  services/               business rules + transactions; one file per area
-  localization/           locale loading, lookup with fallback, placeholders
+  services/               business rules + transactions; one file per area,
+                          including assets.rs (bot-scoped file-id cache) and
+                          localization.rs (persistent per-locale overrides)
+  localization/           embedded locales, override mirror, fallback, placeholders
   bot/
-    mod.rs                router assembly
-    app_state.rs          shared state (pool, config, locales, rate limiter)
+    mod.rs                router assembly and localization initialization
+    app_state.rs          shared state, runtime fallbacks, per-asset/localization locks
+    branding.rs           embedded standard banners + content/bot-scoped cache keys
     callback.rs           THE callback codec (single system, see §5)
     keyboards.rs          THE keyboard builders (single system)
+    keyboards/
+      localization.rs     per-locale admin keyboards, built by the same `Kb`
     rendering.rs          THE message text builders + HTML escaping (single system)
+    rendering/
+      rich.rs             existing View/keyboard → Rich Message payload adapter
+      localization.rs     admin localization views + classic footer fallback
     navigation.rs         THE edit-or-send / answer-callback / error mapping
-                          helpers (single system)
+                          helpers (single system), rich/classic transitions,
+                          length checks and embedded-asset retry
     states.rs             admin/user dialog state machine (pure logic)
     handlers/
       user.rs             /start, catalog browsing, material card, file delivery,
                           search, latest, language selection
-      admin.rs            /admin and all admin callback actions
+      admin.rs            /admin and admin callback dispatch
+      admin/
+        localization.rs   per-locale edit/preview/toggle/reset actions
       dialogs.rs          free-text / document input routed by dialog state
+assets/banners/           optimized PNGs embedded with `include_bytes!`
 locales/                  en.json, uk.json, ru.json (flat key → text)
 migrations/               SQLx migrations (0001_init.sql, ...)
 tests/                    integration tests (temp DBs, mock Telegram API)
@@ -98,17 +110,26 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
    parsing (unknown actions and malformed args are rejected, never trusted).
    All inline buttons in the bot use it; there is exactly one callback entry
    handler that dispatches on the parsed action.
-2. **Keyboards**: all inline keyboards are built in `bot/keyboards.rs` from
-   domain data + localization. No handler constructs `InlineKeyboardButton`
-   directly. Custom emoji ids and colored button styles are applied only here,
-   with a plain-button fallback path.
+2. **Keyboards**: all inline keyboards are built in `bot/keyboards.rs` and its
+   responsibility-split submodules from domain data + localization. No handler
+   constructs `InlineKeyboardButton` directly. Custom emoji ids and colored
+   button styles are applied only here, with a plain-button fallback path.
+   `rendering/rich.rs` converts these same keyboards to rich button blocks; it
+   does not define a second keyboard or callback system.
 3. **Rendering**: all user-visible message texts are built in
-   `bot/rendering.rs` from localization keys. No user-facing string literal in
-   handlers. All dynamic user content is HTML-escaped in one place.
+   `bot/rendering.rs` and its submodules from localization keys. No user-facing
+   string literal in handlers. All dynamic user content is HTML-escaped in one
+   place. The rich adapter accepts only the documented safe formatting subset,
+   rejects nested links and unsupported entities, and returns `None` for
+   classic fallback instead of silently dropping formatting.
 4. **Navigation**: `bot/navigation.rs` owns "edit message if possible, else send
    new", callback-query answering, stale-callback handling and Telegram error
-   mapping. Handlers call these helpers; they never call `bot.send` with
-   hand-built edit logic of their own.
+   mapping. Rich edits use `EditMessageText::rich_message`; undocumented
+   rich↔classic conversions send one explicit new message. Classic photo→text
+   navigation also sends a new message because caption edits cannot remove
+   media. Classic text/caption limits are checked before HTTP. Bundled banner
+   cache entries are bot-scoped; stale ids are evicted and retried once with
+   embedded bytes, and per-asset locks are not held during flood backoff.
 5. **Authorization**: default deny, re-checked from the database role on
    EVERY protected interaction, at two choke points (not only when opening
    /admin): (a) the single callback entry point `bot/handlers/mod.rs::on_callback`
@@ -120,8 +141,11 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
    `services::admins::require_content_manager` / `require_owner` guard the
    admin-management service functions themselves.
 6. **Errors**: `error::AppError` everywhere; `thiserror` only here.
-7. **Localization**: `localization::Locales` only; lookup with fallback
-   user locale → instance default → en → key name.
+7. **Localization**: `localization::Locales` only. `services::settings::locale_for`
+   selects the effective user locale; string lookup then uses that locale's DB
+   override → embedded locale JSON → English DB override → English JSON → key.
+   Greeting/footer overrides are independent for EN/UK/RU and are written via
+   `AppState` so SQLite and the in-memory mirror stay serialized and consistent.
 8. **Dialog state**: `bot/states.rs` + `services::dialogs` (DB-persisted in the
    `dialogs` table so admin dialogs survive restarts). One state machine.
 9. **Database access**: repositories only; multi-write operations run in a
@@ -144,7 +168,10 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
 - Files are stored as Telegram `file_id` / `file_unique_id` only; the bot never
   downloads file content to disk. `file_id` is bound to the bot that received
   it — copying the SQLite file to another bot does NOT transfer files (documented
-  limitation).
+  limitation). Standard banners are embedded in the binary; their lazy upload
+  cache keys include the numeric bot id and artwork hash. A stale cached id is
+  evicted and retried with embedded bytes. Admin-uploaded files/banners still
+  require manual re-upload when moving to a different bot.
 - "Download" counter semantics: incremented after the bot successfully SENDS a
   file to the user (a sent file, not a confirmed client-side download). This is
   documented in README and in the code near the increment.
@@ -161,6 +188,12 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
   ownership check for dialog-scoped actions (a dialog belongs to its admin).
 - All SQL is parameterized. No string-built SQL with user input.
 - All dynamic text in Telegram HTML messages is escaped (`&`, `<`, `>`).
+  Localization formatting is whitelisted; nested links and unsupported named
+  entities such as `&nbsp;` are rejected. URL values are canonicalized before
+  storage and share one validator between rich and classic rendering.
+- Classic messages are rejected before HTTP when their conservative raw-HTML
+  UTF-16 length exceeds Telegram's 4,096 text or 1,024 caption limit (footer
+  included). Do not truncate HTML blindly and do not send invalid requests.
 - Callback data ≤ 64 bytes enforced at construction.
 - Rate limiting: per-user fixed-window limiter in `bot/app_state.rs` applied to
   callbacks and dialog input.
@@ -174,10 +207,14 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
 
 - Locale files: `locales/{en,uk,ru}.json`, flat objects `"key": "text"`,
   placeholders as `{name}`.
-- `en.json` is the reference; every key used in code must exist in `en.json`
-  (a test enforces this) and ideally in uk/ru (fallback covers gaps).
+- `en.json` is the reference; every key used in code must exist in `en.json`.
+  EN/UK/RU key sets must remain identical (tests and validation enforce this).
 - Keys are grouped by prefix: `menu.*`, `cat.*`, `mat.*`, `search.*`, `admin.*`,
-  `dialog.*`, `err.*`, `common.*`.
+  `dialog.*`, `err.*`, `common.*`, `footer.*`.
+- Greeting/footer content and enablement are per-locale overrides, not global
+  settings. Admins can edit, preview, toggle and confirm restoration of embedded
+  defaults independently for EN/UK/RU. Back/navigation cancels a pending edit.
+  Only `rich_menu_enabled` and `branding_enabled` remain global toggles.
 - No user-facing string literals in handlers/keyboards; admin-entered content
   (category names, material titles) is user content, not localization.
 
@@ -190,9 +227,14 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
 - Telegram API is replaced in tests by a local mock HTTP server (wiremock)
   pointed to via telers' `Reqwest::with_api_server`, and/or by feeding updates
   offline. Tests must assert real behavior (DB state, sent request payloads).
+  Legacy integration setup explicitly selects classic mode; rich tests opt in
+  and mock `sendRichMessage`, so a 404 fallback cannot make a test pass for the
+  wrong reason. Cover rich JSON, rich callbacks, embedded multipart uploads,
+  bot-scoped/stale cache behavior, classic fallback and length boundaries.
 - Report honestly separates unit / integration / live-API tests. Never fabricate
   test results. Live Telegram checks require a real token and are marked as
-  manual.
+  manual, including actual client rendering of Bot API 10.2/10.3 Rich Messages,
+  footer links, custom emoji and same-message banner edits.
 
 ## 10. Git and delivery rules
 

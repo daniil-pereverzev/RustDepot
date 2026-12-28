@@ -96,6 +96,27 @@ pub async fn setup_bot() -> TestBot {
     let bot = Bot::with_client(TEST_TOKEN, client);
     let locales = Locales::load_embedded().expect("locales");
     let app = AppState::new(db.pool.clone(), db.config.clone(), locales);
+    app.initialize_localization()
+        .await
+        .expect("localization init");
+    // Existing integration tests explicitly exercise the classic representation.
+    // Rich tests opt in through `enable_rich`/`enable_branding`, so an unexpected
+    // mock 404 can never make a classic assertion pass via fallback.
+    rustdepot::services::settings::set(
+        &db.pool,
+        rustdepot::domain::settings::keys::RICH_MENU_ENABLED,
+        "0",
+    )
+    .await
+    .expect("classic rich setting");
+    rustdepot::services::settings::set(
+        &db.pool,
+        rustdepot::domain::settings::keys::BRANDING_ENABLED,
+        "0",
+    )
+    .await
+    .expect("classic branding setting");
+    app.set_rich_messages_runtime(false);
     TestBot { app, bot, mock, db }
 }
 
@@ -106,6 +127,27 @@ impl TestBot {
             .bot(self.bot.clone())
             .extension(self.app.clone())
             .build()
+    }
+
+    pub async fn enable_rich(&self) {
+        rustdepot::services::settings::set(
+            &self.db.pool,
+            rustdepot::domain::settings::keys::RICH_MENU_ENABLED,
+            "1",
+        )
+        .await
+        .expect("enable rich setting");
+        self.app.set_rich_messages_runtime(true);
+    }
+
+    pub async fn enable_branding(&self) {
+        rustdepot::services::settings::set(
+            &self.db.pool,
+            rustdepot::domain::settings::keys::BRANDING_ENABLED,
+            "1",
+        )
+        .await
+        .expect("enable branding setting");
     }
 
     /// Feed a raw telegram update JSON through the real router.
@@ -129,11 +171,52 @@ impl TestBot {
             .await;
     }
 
+    pub async fn mock_telegram_error(&self, method_name: &str, description: &str) {
+        Mock::given(method("POST"))
+            .and(path(format!("/bot{TEST_TOKEN}/{method_name}")))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "error_code": 400,
+                "description": description,
+            })))
+            .mount(&self.mock)
+            .await;
+    }
+
+    pub async fn mock_telegram_error_once(&self, method_name: &str, description: &str) {
+        Mock::given(method("POST"))
+            .and(path(format!("/bot{TEST_TOKEN}/{method_name}")))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "error_code": 400,
+                "description": description,
+            })))
+            .up_to_n_times(1)
+            .mount(&self.mock)
+            .await;
+    }
+
+    pub async fn mock_telegram_retry_after_once(&self, method_name: &str, seconds: i64) {
+        Mock::given(method("POST"))
+            .and(path(format!("/bot{TEST_TOKEN}/{method_name}")))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests",
+                "parameters": {"retry_after": seconds},
+            })))
+            .up_to_n_times(1)
+            .mount(&self.mock)
+            .await;
+    }
+
     /// Mount the standard answerCallbackQuery + edit/send responses.
     pub async fn mock_common(&self) {
         self.mock_method("answerCallbackQuery", serde_json::json!(true))
             .await;
         self.mock_method("sendMessage", message_result()).await;
+        self.mock_method("sendRichMessage", rich_message_result())
+            .await;
         self.mock_method("editMessageText", message_result()).await;
         self.mock_method("editMessageCaption", message_result())
             .await;
@@ -178,6 +261,36 @@ pub fn photo_message_result() -> serde_json::Value {
         "date": 1_700_000_000,
         "chat": {"id": USER_ID, "type": "private"},
         "photo": [{"file_id": "p1", "file_unique_id": "pu1", "width": 10, "height": 10}]
+    })
+}
+
+pub fn rich_message_result() -> serde_json::Value {
+    serde_json::json!({
+        "message_id": 1,
+        "date": 1_700_000_000,
+        "chat": {"id": USER_ID, "type": "private"},
+        "rich_message": {
+            "blocks": [{"type": "paragraph", "text": "ok"}]
+        }
+    })
+}
+
+pub fn rich_photo_message_result(file_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "message_id": 1,
+        "date": 1_700_000_000,
+        "chat": {"id": USER_ID, "type": "private"},
+        "rich_message": {
+            "blocks": [{
+                "type": "photo",
+                "photo": [{
+                    "file_id": file_id,
+                    "file_unique_id": "rich-pu1",
+                    "width": 800,
+                    "height": 600
+                }]
+            }]
+        }
     })
 }
 
@@ -230,6 +343,27 @@ pub fn custom_emoji_text_update(user_id: i64, emoji_id: &str) -> String {
 
 /// Update JSON: callback query on a bot PHOTO message, so navigation targets
 /// the caption/media (editMessageMedia) instead of the text.
+pub fn callback_update_on_rich(user_id: i64, data: &str) -> String {
+    serde_json::json!({
+        "update_id": 6,
+        "callback_query": {
+            "id": format!("cb-{data}"),
+            "from": {"id": user_id, "is_bot": false, "first_name": "Test"},
+            "message": {
+                "message_id": 10,
+                "date": 1_700_000_000,
+                "chat": {"id": user_id, "type": "private"},
+                "rich_message": {
+                    "blocks": [{"type": "paragraph", "text": "menu"}]
+                }
+            },
+            "chat_instance": "ci",
+            "data": data
+        }
+    })
+    .to_string()
+}
+
 pub fn callback_update_on_photo(user_id: i64, data: &str) -> String {
     format!(
         r#"{{"update_id":5,"callback_query":{{"id":"cb-{data}","from":{{"id":{user_id},"is_bot":false,"first_name":"Test"}},"message":{{"message_id":10,"date":1700000000,"chat":{{"id":{user_id},"type":"private"}},"photo":[{{"file_id":"p1","file_unique_id":"pu1","width":10,"height":10}}]}},"chat_instance":"ci","data":"{data}"}}}}"#
