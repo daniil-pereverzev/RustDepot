@@ -622,6 +622,25 @@ async fn flood_backoff_does_not_block_a_different_bundled_asset() {
     assert_eq!(t.bodies_for("sendRichMessage").await.len(), 3);
 }
 
+fn reply_markup_field(body: &str) -> serde_json::Value {
+    let marker = "name=\"reply_markup\"";
+    let start = body
+        .find(marker)
+        .unwrap_or_else(|| panic!("reply_markup missing in body: {body}"));
+    let after_headers = &body[start..];
+    let (header_end, sep_len) = after_headers
+        .find("\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| after_headers.find("\n\n").map(|i| (i, 2)))
+        .unwrap_or_else(|| panic!("reply_markup headers missing in body: {body}"));
+    let raw = after_headers[header_end + sep_len..]
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("reply_markup value missing in body: {body}"))
+        .trim();
+    serde_json::from_str(raw).unwrap_or_else(|e| panic!("invalid reply_markup JSON {raw:?}: {e}"))
+}
+
 #[tokio::test]
 async fn retry_after_preserves_the_custom_emoji_fallback() {
     let t = setup_bot().await;
@@ -648,10 +667,21 @@ async fn retry_after_preserves_the_custom_emoji_fallback() {
     assert!(!t.app.icons_enabled());
     let requests = t.bodies_for("sendMessage").await;
     assert_eq!(requests.len(), 3, "emoji error, backoff, then success");
-    assert!(requests[0].contains("icon_custom_emoji_id"));
+    assert!(
+        reply_markup_field(&requests[0])
+            .to_string()
+            .contains("icon_custom_emoji_id")
+    );
     for body in &requests[1..] {
-        assert!(!body.contains("icon_custom_emoji_id"), "{body}");
-        assert!(!body.contains("303"), "rejected icon id returned: {body}");
+        let reply_markup = reply_markup_field(body).to_string();
+        assert!(
+            !reply_markup.contains("icon_custom_emoji_id"),
+            "{reply_markup}"
+        );
+        assert!(
+            !reply_markup.contains("303"),
+            "rejected icon id returned: {reply_markup}"
+        );
     }
 }
 
@@ -714,9 +744,11 @@ async fn emoji_rejection_retries_plain_when_icons_are_disabled_in_flight() {
         .expect("emoji rejection must still receive a plain retry");
     let requests = t.bodies_for("sendMessage").await;
     assert_eq!(requests.len(), 2);
-    assert!(requests[0].contains("icon_custom_emoji_id"));
-    assert!(!requests[1].contains("icon_custom_emoji_id"));
-    assert!(!requests[1].contains("303"));
+    let first_markup = reply_markup_field(&requests[0]).to_string();
+    let retry_markup = reply_markup_field(&requests[1]).to_string();
+    assert!(first_markup.contains("icon_custom_emoji_id"));
+    assert!(!retry_markup.contains("icon_custom_emoji_id"));
+    assert!(!retry_markup.contains("303"));
 }
 
 #[tokio::test]
