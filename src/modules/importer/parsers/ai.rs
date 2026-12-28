@@ -104,6 +104,16 @@ impl<'a> AiParser<'a> {
         text: &str,
         cancel: &CancellationToken,
     ) -> Result<ParsedMeta, AiError> {
+        Ok(self.parse_with_usage(text, cancel).await?.meta)
+    }
+
+    /// Like [`Self::parse`] but also reports the provider's token usage so
+    /// the pipeline can enforce the daily budget.
+    pub async fn parse_with_usage(
+        &self,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<AiParseOutcome, AiError> {
         let capped: String = text.chars().take(MAX_AI_INPUT_CHARS).collect();
         let user_text = format!(
             "Extract metadata from the following untrusted Telegram post. \
@@ -118,8 +128,21 @@ impl<'a> AiParser<'a> {
             timeout: REQUEST_TIMEOUT,
         };
         let response = self.provider.complete(&request, cancel).await?;
-        validate_ai_meta(&response.content_json)
+        let meta = validate_ai_meta(&response.content_json)?;
+        Ok(AiParseOutcome {
+            meta,
+            prompt_tokens: response.prompt_tokens,
+            completion_tokens: response.completion_tokens,
+        })
     }
+}
+
+/// Successful AI parse together with the provider-reported token usage.
+#[derive(Debug, Clone)]
+pub struct AiParseOutcome {
+    pub meta: ParsedMeta,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
 }
 
 /// Raw deserialization target. Wrong types fail deserialization; missing

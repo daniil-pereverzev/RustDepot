@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS import_sources (
     allow_ai             INTEGER NOT NULL DEFAULT 0,     -- explicit owner consent per source
     fallback_category_id INTEGER REFERENCES categories (id) ON DELETE SET NULL,
     last_sync_at         INTEGER,
-    last_message_id      INTEGER NOT NULL DEFAULT 0,     -- high-water mark (imported/skipped only)
+    last_message_id      INTEGER NOT NULL DEFAULT 0,     -- high-water mark of fetched messages;
+                           -- retries of failed items are driven by import_items.status
     created_at           INTEGER NOT NULL,
     updated_at           INTEGER NOT NULL
 );

@@ -10,8 +10,9 @@
 //! Field-name aliases are admin-configurable through the
 //! `importer.template_aliases` setting (JSON object field → [aliases]).
 
-// The AI parser requires the `importer-ai` feature (HTTP provider).
-#[cfg(feature = "importer-ai")]
+// The AI parser itself only depends on the provider trait (no HTTP), so it
+// is always compiled with the importer; the `importer-ai` feature gates the
+// Mistral HTTP provider in `providers::mistral`.
 pub mod ai;
 pub mod template;
 use std::collections::HashMap;

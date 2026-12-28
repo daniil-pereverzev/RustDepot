@@ -121,6 +121,35 @@ async fn validate_categories(conn: &mut SqliteConnection, category_ids: &[i64]) 
 /// Create a material from a completed draft (unpublished). All related rows
 /// are written in one transaction.
 pub async fn create(pool: &SqlitePool, actor_id: i64, draft: &MaterialDraft) -> Result<Material> {
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.begin().await?;
+    let material = create_in_tx(&mut tx, actor_id, draft).await?;
+    tx.commit().await?;
+    drop(conn);
+
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "material.create",
+        &material.id.to_string(),
+        "ok",
+        &material.title,
+    )
+    .await;
+    Ok(material)
+}
+
+/// Transaction-composable variant of [`create`]: the caller owns the
+/// transaction, so the material can be written atomically together with
+/// other rows (the importer persists its progress in the same commit).
+/// Validation and the audit entry are the caller's responsibility here;
+/// `create` wraps this with both.
+pub async fn create_in_tx(
+    conn: &mut SqliteConnection,
+    actor_id: i64,
+    draft: &MaterialDraft,
+) -> Result<Material> {
+    let _ = actor_id; // audit is written by the outer `create` wrapper
     let title = validate_title(draft.title.as_deref().unwrap_or(""))?;
     let description = validate_description(draft.description.as_deref().unwrap_or(""))?;
     let version = validate_version(draft.version.as_deref())?;
@@ -131,15 +160,13 @@ pub async fn create(pool: &SqlitePool, actor_id: i64, draft: &MaterialDraft) -> 
         )));
     }
 
-    let mut conn = pool.acquire().await?;
-    let mut tx = conn.begin().await?;
-    validate_categories(&mut tx, &draft.category_ids).await?;
+    validate_categories(conn, &draft.category_ids).await?;
     if let Some(status_id) = draft.status_id {
-        StatusRepo::require(&mut tx, status_id).await?;
+        StatusRepo::require(conn, status_id).await?;
     }
 
     let material = MaterialRepo::create(
-        &mut tx,
+        conn,
         NewMaterial {
             title: &title,
             description: &description,
@@ -148,10 +175,10 @@ pub async fn create(pool: &SqlitePool, actor_id: i64, draft: &MaterialDraft) -> 
         },
     )
     .await?;
-    MaterialRepo::set_categories(&mut tx, material.id, &draft.category_ids).await?;
+    MaterialRepo::set_categories(conn, material.id, &draft.category_ids).await?;
     for (idx, file) in draft.files.iter().enumerate() {
         MaterialRepo::add_file(
-            &mut tx,
+            conn,
             material.id,
             NewMediaFile {
                 file_id: &file.file_id,
@@ -165,20 +192,8 @@ pub async fn create(pool: &SqlitePool, actor_id: i64, draft: &MaterialDraft) -> 
         )
         .await?;
     }
-    MaterialRepo::set_tags(&mut tx, material.id, &tags).await?;
-    catalog::rebuild_search_index(&mut tx, material.id).await?;
-    tx.commit().await?;
-    drop(conn);
-
-    crate::services::audit::log_lossy(
-        pool,
-        actor_id,
-        "material.create",
-        &material.id.to_string(),
-        "ok",
-        &title,
-    )
-    .await;
+    MaterialRepo::set_tags(conn, material.id, &tags).await?;
+    catalog::rebuild_search_index(conn, material.id).await?;
     Ok(material)
 }
 

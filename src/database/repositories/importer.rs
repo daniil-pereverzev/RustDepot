@@ -471,6 +471,60 @@ impl ItemRepo {
             .await?;
         Ok(())
     }
+
+    /// Record that the source message changed after it was imported. The
+    /// item keeps its `imported` status and material link; only the hash and
+    /// a note are updated, so a re-import never touches the (possibly
+    /// hand-edited) catalog material.
+    pub async fn note_source_edit(
+        conn: &mut SqliteConnection,
+        item_id: i64,
+        new_sha256: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE import_items SET content_sha256 = ?2, error = 'source_edited' \
+             WHERE id = ?1 AND status = 'imported'",
+        )
+        .bind(item_id)
+        .bind(new_sha256)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Items whose processing left a note or error (admin review queue),
+    /// newest first.
+    pub async fn list_with_notes(
+        conn: &mut SqliteConnection,
+        source_id: Option<i64>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ImportItem>> {
+        let rows = match source_id {
+            Some(source_id) => {
+                sqlx::query_as::<_, ImportItem>(
+                    "SELECT * FROM import_items WHERE source_id = ?1 AND error != '' \
+                     ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+                )
+                .bind(source_id)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&mut *conn)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, ImportItem>(
+                    "SELECT * FROM import_items WHERE error != '' \
+                     ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+                )
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&mut *conn)
+                .await?
+            }
+        };
+        Ok(rows)
+    }
 }
 
 pub struct RunRepo;
@@ -591,6 +645,33 @@ impl RunRepo {
                     .await?
             }
         })
+    }
+
+    /// Finish timestamp of the most recent finished run of a source
+    /// (scheduler basis for interval schedules).
+    pub async fn last_finished_at(
+        conn: &mut SqliteConnection,
+        source_id: i64,
+    ) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT MAX(finished_at) FROM import_runs \
+             WHERE source_id = ?1 AND status != 'running'",
+        )
+        .bind(source_id)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
+    /// Whether a run of this source is currently marked running (overlap
+    /// guard at the database level, in addition to the in-process registry).
+    pub async fn has_running(conn: &mut SqliteConnection, source_id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM import_runs WHERE source_id = ?1 AND status = 'running'",
+        )
+        .bind(source_id)
+        .fetch_one(&mut *conn)
+        .await?
+            > 0)
     }
 }
 
