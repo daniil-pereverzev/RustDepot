@@ -68,3 +68,35 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Compile all targets
         run: cargo build --all-targets
+
+  features:
+    name: Feature combinations (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The minimal build must compile and test without any optional
+        # module; each importer capability must also compile standalone.
+        features:
+          - ""
+          - "importer"
+          - "importer,importer-ai"
+          - "importer,importer-telegram"
+          - "importer,importer-ai,importer-telegram"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check feature combination
+        run: |
+          if [ -z "${{ matrix.features }}" ]; then
+            cargo check --no-default-features --all-targets
+            cargo clippy --no-default-features --all-targets -- -D warnings
+            cargo test --no-default-features --all-targets
+          else
+            cargo check --no-default-features --features "${{ matrix.features }}" --all-targets
+            cargo clippy --no-default-features --features "${{ matrix.features }}" --all-targets -- -D warnings
+          fi

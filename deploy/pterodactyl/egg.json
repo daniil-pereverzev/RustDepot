@@ -105,6 +105,30 @@
             "user_editable": true,
             "rules": "required|in:en,uk,ru",
             "field_type": "text"
+        },
+        {
+            "name": "Telegram API ID (Importer, optional)",
+            "description": "Numeric app id from my.telegram.org for the optional Importer module's dedicated Telegram account. Leave empty to disable MTProto import; the bot works without it.",
+            "env_variable": "TELEGRAM_API_ID",
+            "default_value": "",
+            "rules": "nullable|string|max:32",
+            "required": false
+        },
+        {
+            "name": "Telegram API Hash (Importer, optional)",
+            "description": "App hash from my.telegram.org, paired with TELEGRAM_API_ID. Secret: never share it. Leave empty when the Importer is not used.",
+            "env_variable": "TELEGRAM_API_HASH",
+            "default_value": "",
+            "rules": "nullable|string|max:64",
+            "required": false
+        },
+        {
+            "name": "Mistral API Key (Importer AI, optional)",
+            "description": "API key for the optional AI parser (Mistral). Used only for sources where the owner explicitly allows AI. Leave empty to disable AI parsing.",
+            "env_variable": "MISTRAL_API_KEY",
+            "default_value": "",
+            "rules": "nullable|string|max:200",
+            "required": false
         }
     ]
 }

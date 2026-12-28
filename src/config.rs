@@ -94,20 +94,13 @@ impl Config {
             ))
         })?;
 
-        // Optional importer secrets. Absent = the corresponding capability is
-        // unavailable; existing installations need no new variables.
-        let telegram_api_id = match std::env::var("TELEGRAM_API_ID") {
-            Ok(raw) => Some(raw.trim().parse::<i32>().map_err(|_| {
-                AppError::Config("TELEGRAM_API_ID must be a numeric app id".into())
-            })?),
-            Err(_) => None,
-        };
-        let telegram_api_hash = std::env::var("TELEGRAM_API_HASH")
-            .ok()
-            .filter(|v| !v.is_empty());
-        let mistral_api_key = std::env::var("MISTRAL_API_KEY")
-            .ok()
-            .filter(|v| !v.is_empty());
+        // Optional importer secrets. Absent or EMPTY = the corresponding
+        // capability is unavailable; existing installations (and panels that
+        // export unfilled optional variables as empty strings) need no new
+        // variables.
+        let telegram_api_id = parse_optional_api_id(std::env::var("TELEGRAM_API_ID").ok())?;
+        let telegram_api_hash = optional_secret(std::env::var("TELEGRAM_API_HASH").ok());
+        let mistral_api_key = optional_secret(std::env::var("MISTRAL_API_KEY").ok());
 
         Ok(Self {
             bot_token,
@@ -155,6 +148,23 @@ pub fn normalize_locale(raw: &str) -> Option<String> {
     }
 }
 
+/// Trimmed optional secret: absent or blank means "not configured".
+fn optional_secret(raw: Option<String>) -> Option<String> {
+    raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Optional numeric Telegram api id: absent/blank = None, non-numeric = error.
+fn parse_optional_api_id(raw: Option<String>) -> Result<Option<i32>> {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<i32>()
+            .map(Some)
+            .map_err(|_| AppError::Config("TELEGRAM_API_ID must be a numeric app id".into())),
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +197,29 @@ mod tests {
         assert!(!debug.contains("super-secret-key"));
         assert!(debug.contains("<redacted>"));
         assert!(debug.contains("12345"), "non-secret api id stays visible");
+    }
+
+    #[test]
+    fn empty_optional_env_means_not_configured() {
+        // Panels export unfilled optional variables as empty strings; that
+        // must never break startup of existing installations.
+        assert_eq!(parse_optional_api_id(None).unwrap(), None);
+        assert_eq!(parse_optional_api_id(Some("".to_string())).unwrap(), None);
+        assert_eq!(
+            parse_optional_api_id(Some("   ".to_string())).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_api_id(Some("12345".to_string())).unwrap(),
+            Some(12345)
+        );
+        assert!(parse_optional_api_id(Some("abc".to_string())).is_err());
+        assert_eq!(optional_secret(None), None);
+        assert_eq!(optional_secret(Some("".to_string())), None);
+        assert_eq!(optional_secret(Some("  ".to_string())), None);
+        assert_eq!(
+            optional_secret(Some(" key ".to_string())),
+            Some("key".to_string())
+        );
     }
 }
