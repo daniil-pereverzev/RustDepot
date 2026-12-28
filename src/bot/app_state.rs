@@ -8,6 +8,7 @@ use sqlx::SqlitePool;
 
 use crate::config::Config;
 use crate::localization::Locales;
+use crate::modules::manager::ModuleManager;
 
 type AssetLock = Arc<tokio::sync::Mutex<()>>;
 type AssetLocks = Arc<Mutex<HashMap<&'static str, AssetLock>>>;
@@ -72,10 +73,13 @@ pub struct AppState {
     pub(super) design_icons: Arc<std::sync::RwLock<Vec<String>>>,
     design_icons_refresh: Arc<tokio::sync::Mutex<()>>,
     pub limiter: Arc<RateLimiter>,
+    /// Optional module subsystem (lifecycle, persisted enablement).
+    pub modules: Arc<ModuleManager>,
 }
 
 impl AppState {
     pub fn new(pool: SqlitePool, config: Config, locales: Locales) -> Self {
+        let modules = crate::modules::registry::build(pool.clone(), &config);
         Self {
             pool,
             config: Arc::new(config),
@@ -87,6 +91,7 @@ impl AppState {
             design_icons: Default::default(),
             design_icons_refresh: Default::default(),
             limiter: Arc::new(RateLimiter::new(40, 15)),
+            modules,
         }
     }
 

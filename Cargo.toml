@@ -7,6 +7,19 @@ description = "Self-hosted Telegram file catalog and distribution bot"
 license = "MIT"
 publish = false
 
+[features]
+# Full build (default): the bot plus the optional module subsystem with the
+# Importer module and its network clients. Minimal builds exclude everything
+# optional: `cargo build --no-default-features`.
+default = ["importer", "importer-ai", "importer-telegram"]
+# Importer core: storage, template parser, pipeline, scheduler, attachment
+# safety. No external network clients beyond the Bot API itself.
+importer = ["dep:sha2", "dep:zip", "dep:tokio-util"]
+# AI parser with the Mistral provider (adds an HTTP client).
+importer-ai = ["importer", "dep:reqwest"]
+# Telegram MTProto source (grammers) and the interactive `import-auth` CLI.
+importer-telegram = ["importer", "dep:grammers-client", "dep:grammers-session"]
+
 [dependencies]
 telers = { version = "=1.0.0-beta.13", default-features = false, features = [
     "rustls-tls",
@@ -36,6 +49,23 @@ thiserror = "2"
 dotenvy = "0.15"
 futures = "0.3"
 url = "2"
+
+# Optional module dependencies (see [features]). All are pure-Rust or already
+# use the aws-lc-rs rustls provider, so the cargo-zigbuild GLIBC 2.28 release
+# targets are unaffected. MSRV of every addition is <= the project MSRV 1.94
+# (verified with `cargo info`: sha2 1.88, zip 1.89, tokio-util 1.85,
+# reqwest 1.85; grammers declares no rust-version and builds on stable).
+sha2 = { version = "0.11", optional = true }
+zip = { version = "9", optional = true, default-features = false, features = [
+    "deflate",
+] }
+tokio-util = { version = "0.7", optional = true, features = ["rt"] }
+reqwest = { version = "0.13", optional = true, default-features = false, features = [
+    "rustls",
+    "json",
+] }
+grammers-client = { version = "0.12", optional = true, default-features = false }
+grammers-session = { version = "0.12", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

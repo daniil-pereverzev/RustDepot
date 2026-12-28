@@ -127,3 +127,42 @@ pub async fn set(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
 pub async fn set_page_size(pool: &SqlitePool, page_size: i64) -> Result<()> {
     set(pool, keys::PAGE_SIZE, &page_size.to_string()).await
 }
+
+/// Persisted desired state of an optional module (absent = disabled).
+/// Module flags are written by the module manager, not through the generic
+/// admin settings editor, so they bypass the unknown-key rejection above.
+pub async fn module_enabled(pool: &SqlitePool, module_id: &str) -> bool {
+    if !crate::domain::settings::valid_module_id(module_id) {
+        return false;
+    }
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::error!(%err, module = module_id, "cannot read module flag");
+            return false;
+        }
+    };
+    SettingsRepo::get(
+        &mut conn,
+        &crate::domain::settings::module_enabled_key(module_id),
+    )
+    .await
+    .map(|value| value.as_deref() == Some("1"))
+    .unwrap_or(false)
+}
+
+/// Persist the desired state of an optional module.
+pub async fn set_module_enabled(pool: &SqlitePool, module_id: &str, enabled: bool) -> Result<()> {
+    if !crate::domain::settings::valid_module_id(module_id) {
+        return Err(AppError::validation(format!(
+            "invalid module id: {module_id}"
+        )));
+    }
+    let mut conn = pool.acquire().await?;
+    SettingsRepo::set(
+        &mut conn,
+        &crate::domain::settings::module_enabled_key(module_id),
+        if enabled { "1" } else { "0" },
+    )
+    .await
+}

@@ -26,6 +26,21 @@ pub mod keys {
     pub const BRANDING_ENABLED: &str = "branding_enabled";
 }
 
+/// Settings key holding the persisted desired state of an optional module
+/// (`1` = enabled, `0`/absent = disabled). See `modules::manager`.
+pub fn module_enabled_key(module_id: &str) -> String {
+    format!("module.{module_id}.enabled")
+}
+
+/// Module ids are stable slugs used in settings keys and callback data.
+pub fn valid_module_id(module_id: &str) -> bool {
+    !module_id.is_empty()
+        && module_id.len() <= 32
+        && module_id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
 pub const DEFAULT_BOT_NAME: &str = "RustDepot";
 pub const DEFAULT_PAGE_SIZE: i64 = 8;
 pub const MAX_PAGE_SIZE: i64 = 50;
