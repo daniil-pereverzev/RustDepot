@@ -111,7 +111,8 @@ jobs:
             ghcr.io/pterodactyl/yolks:debian \
             -c '
               set -euo pipefail
-              ldd --version | head -n 1
+              LDD_VER="$(ldd --version)"
+              printf '%s\n' "${LDD_VER%%$'\n'*}"
               LDD_OUT="$(ldd /app/rustdepot 2>&1)"
               echo "$LDD_OUT"
               if grep -qE "not found|version .*GLIBC_" <<<"$LDD_OUT"; then
