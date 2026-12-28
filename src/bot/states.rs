@@ -48,6 +48,20 @@ pub enum DialogState {
     CategoryBannerUpload,
     /// Admin is sending a banner photo for the instance-wide menu banner.
     BannerUpload,
+    /// Owner is searching the Telegram chat list for a new import source.
+    ImporterChatSearch,
+    /// Owner is entering an import interval (seconds) for a source.
+    ImporterScheduleInterval,
+    /// Owner is entering a daily run time (HH:MM UTC) for a source.
+    ImporterScheduleDaily,
+    /// Owner is entering the AI provider model name.
+    ImporterAiModel,
+    /// Owner is entering the daily AI budget (USD cents).
+    ImporterAiBudget,
+    /// Owner is entering the daily AI request cap.
+    ImporterAiRequests,
+    /// Owner is editing the template field-alias map (JSON).
+    ImporterAliases,
 }
 
 impl DialogState {
@@ -234,6 +248,18 @@ pub struct LocalizationEditData {
     pub key: String,
 }
 
+/// Payload of the importer chat-search dialog (keeps the result page).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImporterChatSearchData {
+    pub page: u32,
+}
+
+/// Payload of the importer schedule dialogs (which source is being set).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImporterSourceData {
+    pub source_id: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +273,13 @@ mod tests {
             DialogState::IconPick,
             DialogState::LocalizationEdit,
             DialogState::BannerUpload,
+            DialogState::ImporterChatSearch,
+            DialogState::ImporterScheduleInterval,
+            DialogState::ImporterScheduleDaily,
+            DialogState::ImporterAiModel,
+            DialogState::ImporterAiBudget,
+            DialogState::ImporterAiRequests,
+            DialogState::ImporterAliases,
         ] {
             let raw = state.as_str();
             assert_eq!(DialogState::parse(&raw), Some(state));

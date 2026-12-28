@@ -44,6 +44,9 @@ pub async fn setup_with_locale(locale: &str) -> TestDb {
         owner_id: 4242,
         data_dir: dir.path().to_path_buf(),
         default_locale: locale.to_string(),
+        telegram_api_id: None,
+        telegram_api_hash: None,
+        mistral_api_key: None,
     };
     database::seed(&pool, &config).await.expect("seed");
     TestDb {

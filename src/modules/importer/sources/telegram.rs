@@ -1,0 +1,605 @@
+//! Telegram MTProto source (feature `importer-telegram`).
+//!
+//! Uses a dedicated user account through grammers (layer 233). The main bot
+//! keeps using Telers/Bot API exclusively; this client exists only to read
+//! history and forum topics the bot cannot see. Rules:
+//! - only sources explicitly configured by the owner are accessed;
+//! - protected-content restrictions are never bypassed (access errors surface
+//!   as [`SourceError::AccessDenied`]);
+//! - FloodWait, access loss and session revocation map to typed errors;
+//! - the session file never leaves `DATA_DIR` and is never logged.
+//!
+//! Note on grammers 0.12 (layer 233): forums/supergroups arrive as
+//! [`Peer::Group`] whose raw TL channel carries the `forum` flag; broadcast
+//! channels are [`Peer::Channel`]; the new minimal `community` constructor is
+//! [`Peer::Community`].
+
+use std::sync::{Arc, Mutex};
+
+use grammers_client::peer::Peer;
+use grammers_client::session::Session;
+use grammers_client::session::types::{PeerId, PeerRef};
+use grammers_client::{Client, InvocationError, SenderPool, tl};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Config;
+use crate::modules::importer::sources::session::{FileSession, session_path};
+use crate::modules::importer::sources::{
+    AccountInfo, FetchBatch, FetchRequest, ImportSource, SourceAttachment, SourceChat, SourceError,
+    SourceFuture, SourceMessage, SourceTopic,
+};
+
+/// Forum "General" topic id and topic matching live in the shared sources
+/// module (single system); re-exported here for existing call sites.
+pub use crate::modules::importer::sources::{GENERAL_TOPIC_ID, topic_matches};
+
+/// Avatar download cap for the admin UI.
+const MAX_AVATAR_BYTES: u64 = 64 * 1024;
+/// Cap on dialogs materialized by one `list_chats` call; the admin picker
+/// paginates locally, so a huge account cannot grow this without bound.
+const MAX_DIALOGS_LISTED: usize = 500;
+/// Raw history messages scanned per fetch call at most. A sparse topic
+/// filter must not turn one fetch into an unbounded history walk; the
+/// pipeline calls again from `max_scanned_id` until `has_more` is false.
+const RAW_SCAN_MULTIPLIER: usize = 10;
+const RAW_SCAN_MIN: usize = 100;
+
+/// The Telegram MTProto source bound to one user session.
+pub struct TelegramSource {
+    client: Client,
+    session: Arc<FileSession>,
+    runner: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TelegramSource {
+    /// Connect with the configured API credentials and the saved session.
+    ///
+    /// Errors:
+    /// - [`SourceError::NotConfigured`] when credentials are missing or no
+    ///   session exists yet (run `rustdepot import-auth`);
+    /// - [`SourceError::SessionRevoked`] when a session file exists but
+    ///   Telegram no longer accepts it.
+    pub async fn connect(config: &Config) -> Result<Self, SourceError> {
+        let api_id = config.telegram_api_id.ok_or(SourceError::NotConfigured)?;
+        if config.telegram_api_hash.is_none() {
+            return Err(SourceError::NotConfigured);
+        }
+        let path = session_path(&config.data_dir);
+        let (session, existed) = FileSession::open(path)
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+        let pool = SenderPool::new(session.clone(), api_id);
+        let SenderPool { runner, handle, .. } = pool;
+        let client = Client::new(handle);
+        let runner_handle = tokio::spawn(runner.run());
+
+        let authorized = client.is_authorized().await.map_err(map_invocation_error);
+        match authorized {
+            Ok(true) => Ok(Self {
+                client,
+                session,
+                runner: Mutex::new(Some(runner_handle)),
+            }),
+            Ok(false) => {
+                runner_handle.abort();
+                Err(if existed {
+                    SourceError::SessionRevoked
+                } else {
+                    SourceError::NotConfigured
+                })
+            }
+            Err(err) => {
+                runner_handle.abort();
+                Err(err)
+            }
+        }
+    }
+
+    /// The connected client (diagnostics and the CLI auth flow).
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    async fn peer_ref(&self, chat_id: i64) -> Result<PeerRef, SourceError> {
+        let peer_id = PeerId::from_bot_api_dialog_id(chat_id).ok_or(SourceError::NotFound)?;
+        self.session
+            .peer_ref(peer_id)
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?
+            .ok_or(SourceError::AccessDenied)
+    }
+}
+
+impl Drop for TelegramSource {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.runner.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+        // Best-effort final persist of throttled state.
+        let _ = self.session.flush();
+    }
+}
+
+/// Map a grammers invocation error to the source error taxonomy.
+/// Error names are Telegram RPC constants (no user content, no secrets).
+pub fn map_invocation_error(err: InvocationError) -> SourceError {
+    match err {
+        InvocationError::Rpc(rpc) => {
+            if rpc.is("FLOOD_WAIT") {
+                SourceError::FloodWait(u64::from(rpc.value.unwrap_or(0)))
+            } else if rpc.name == "AUTH_KEY_UNREGISTERED" || rpc.name == "AUTH_KEY_INVALID" {
+                SourceError::SessionRevoked
+            } else if [
+                "USER_NOT_PARTICIPANT",
+                "CHAT_WRITE_FORBIDDEN",
+                "CHANNEL_PRIVATE",
+                "PEER_ID_INVALID",
+                "ACCESS_DENIED",
+                "USER_PRIVACY_RESTRICTED",
+                "INPUT_USER_DEACTIVATED",
+            ]
+            .iter()
+            .any(|name| rpc.name.contains(name))
+            {
+                SourceError::AccessDenied
+            } else if rpc.name.contains("NOT_FOUND") {
+                SourceError::NotFound
+            } else {
+                SourceError::Network(format!("rpc error {} ({})", rpc.name, rpc.code))
+            }
+        }
+        InvocationError::Io(err) => SourceError::Network(format!("io: {err}")),
+        InvocationError::Session(_) => SourceError::Network("session error".to_string()),
+        _ => SourceError::Network("invocation failed".to_string()),
+    }
+}
+
+/// Whether a group peer is a forum (megagroup with the forum flag).
+fn group_is_forum(group: &grammers_client::peer::Group) -> bool {
+    matches!(&group.raw, tl::enums::Chat::Channel(channel) if channel.forum)
+}
+
+/// Map a grammers message to the source format.
+fn map_message(message: &grammers_client::message::Message) -> SourceMessage {
+    let topic_id = message.reply_header().and_then(|header| match header {
+        tl::enums::MessageReplyHeader::Header(header) => header.reply_to_top_id,
+        _ => None,
+    });
+    let topic_id = topic_id.map(i64::from);
+    let attachments = message
+        .media()
+        .as_ref()
+        .and_then(map_media)
+        .into_iter()
+        .collect();
+    SourceMessage {
+        id: i64::from(message.id()),
+        date: message.date().as_second(),
+        text: message.text().to_string(),
+        attachments,
+        grouped_id: message.grouped_id(),
+        topic_id,
+    }
+}
+
+/// Map message media to an attachment descriptor (metadata only).
+fn map_media(media: &grammers_client::media::Media) -> Option<SourceAttachment> {
+    use grammers_client::media::Media;
+    match media {
+        Media::Photo(photo) => Some(SourceAttachment {
+            file_name: None,
+            mime_type: Some("image/jpeg".to_string()),
+            size_bytes: photo.size().map(|size| size as u64),
+            kind: "photo".to_string(),
+        }),
+        Media::Document(document) => Some(SourceAttachment {
+            file_name: document.name().map(str::to_string),
+            mime_type: document.mime_type().map(str::to_string),
+            size_bytes: document.size().map(|size| size as u64),
+            kind: document_kind(document).to_string(),
+        }),
+        Media::Sticker(sticker) => Some(SourceAttachment {
+            file_name: sticker.document.name().map(str::to_string),
+            mime_type: sticker.document.mime_type().map(str::to_string),
+            size_bytes: sticker.document.size().map(|size| size as u64),
+            kind: "sticker".to_string(),
+        }),
+        // Polls, geo, contacts, dice, web pages, ... carry no downloadable
+        // file for the catalog.
+        _ => None,
+    }
+}
+
+/// Catalog kind for a document, from its TL attributes.
+fn document_kind(document: &grammers_client::media::Document) -> &'static str {
+    if document.is_animated() {
+        "animation"
+    } else if document.resolution().is_some() {
+        "video"
+    } else if document.audio_title().is_some() || document.performer().is_some() {
+        "audio"
+    } else if document.duration().is_some() {
+        "voice"
+    } else {
+        "document"
+    }
+}
+
+impl ImportSource for TelegramSource {
+    fn kind(&self) -> &'static str {
+        "telegram"
+    }
+
+    fn list_chats<'a>(
+        &'a self,
+        query: Option<&'a str>,
+        cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, Vec<SourceChat>> {
+        Box::pin(async move {
+            let query = query
+                .map(|q| q.trim().to_lowercase())
+                .filter(|q| !q.is_empty());
+            let mut iter = self.client.iter_dialogs();
+            let mut out = Vec::new();
+            while let Some(dialog) = iter.next().await.map_err(map_invocation_error)? {
+                if cancel.is_cancelled() {
+                    return Err(SourceError::Cancelled);
+                }
+                let peer = dialog.peer();
+                let title = peer.name().unwrap_or("").to_string();
+                let username = peer.username().map(str::to_string);
+                if let Some(query) = &query {
+                    let haystack = format!(
+                        "{} {}",
+                        title.to_lowercase(),
+                        username.as_deref().unwrap_or("").to_lowercase()
+                    );
+                    if !haystack.contains(query.as_str()) {
+                        continue;
+                    }
+                }
+                let (is_forum, is_channel) = match peer {
+                    Peer::Channel(_) => (false, true),
+                    Peer::Group(group) => (group_is_forum(group), false),
+                    _ => (false, false),
+                };
+                out.push(SourceChat {
+                    id: peer.id().bot_api_dialog_id_unchecked(),
+                    title,
+                    username,
+                    is_forum,
+                    is_channel,
+                    // Avatars are fetched on demand via `chat_avatar`.
+                    avatar: None,
+                });
+                if out.len() >= MAX_DIALOGS_LISTED {
+                    break;
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn chat_avatar<'a>(
+        &'a self,
+        chat_id: i64,
+        cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            let peer_ref = self.peer_ref(chat_id).await?;
+            // Most recent profile photo (works for users, groups, channels).
+            let mut photos = self.client.iter_profile_photos(peer_ref);
+            let photo = photos.next().await.map_err(map_invocation_error)?;
+            let Some(photo) = photo else {
+                return Ok(None);
+            };
+            let mut iter = self.client.iter_download(&photo);
+            let mut out = Vec::new();
+            while let Some(chunk) = iter.next().await.map_err(map_invocation_error)? {
+                if cancel.is_cancelled() {
+                    return Err(SourceError::Cancelled);
+                }
+                if out.len() + chunk.len() > MAX_AVATAR_BYTES as usize {
+                    break;
+                }
+                out.extend_from_slice(&chunk);
+            }
+            if out.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(out))
+            }
+        })
+    }
+
+    fn list_topics<'a>(
+        &'a self,
+        chat_id: i64,
+        cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, Vec<SourceTopic>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            let peer_ref = self.peer_ref(chat_id).await?;
+            let peer = self
+                .client
+                .resolve_peer(peer_ref)
+                .await
+                .map_err(map_invocation_error)?;
+            let is_forum = match &peer {
+                Peer::Group(group) => group_is_forum(group),
+                Peer::Channel(channel) => channel.raw.forum,
+                _ => false,
+            };
+            if !is_forum {
+                return Ok(Vec::new());
+            }
+            let result = self
+                .client
+                .invoke(&tl::functions::messages::GetForumTopics {
+                    peer: peer_ref.into(),
+                    q: None,
+                    offset_date: 0,
+                    offset_id: 0,
+                    offset_topic: 0,
+                    limit: 100,
+                })
+                .await
+                .map_err(map_invocation_error)?;
+            let tl::enums::messages::ForumTopics::Topics(topics) = result;
+            Ok(topics
+                .topics
+                .iter()
+                .filter_map(|topic| match topic {
+                    tl::enums::ForumTopic::Topic(topic) => Some(SourceTopic {
+                        id: i64::from(topic.id),
+                        title: topic.title.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect())
+        })
+    }
+
+    fn check_access<'a>(
+        &'a self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            let peer_ref = self.peer_ref(chat_id).await?;
+            let peer = self
+                .client
+                .resolve_peer(peer_ref)
+                .await
+                .map_err(map_invocation_error)?;
+            let Some(topic_id) = topic_id else {
+                return Ok(());
+            };
+            // A topic id is only meaningful for forums; verify the topic
+            // still exists so a deleted topic fails loudly instead of
+            // silently importing nothing forever.
+            let is_forum = match &peer {
+                Peer::Group(group) => group_is_forum(group),
+                Peer::Channel(channel) => channel.raw.forum,
+                _ => false,
+            };
+            if !is_forum {
+                return Err(SourceError::NotFound);
+            }
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            let result = self
+                .client
+                .invoke(&tl::functions::messages::GetForumTopicsById {
+                    peer: peer_ref.into(),
+                    topics: vec![topic_id as i32],
+                })
+                .await
+                .map_err(map_invocation_error)?;
+            let tl::enums::messages::ForumTopics::Topics(topics) = result;
+            let exists = topics.topics.iter().any(|topic| match topic {
+                tl::enums::ForumTopic::Topic(topic) => i64::from(topic.id) == topic_id,
+                _ => false,
+            });
+            if exists {
+                Ok(())
+            } else {
+                Err(SourceError::NotFound)
+            }
+        })
+    }
+
+    fn fetch_messages<'a>(
+        &'a self,
+        request: FetchRequest,
+        cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, FetchBatch> {
+        Box::pin(async move {
+            let peer_ref = self.peer_ref(request.chat_id).await?;
+            // NB: `iter_messages` has no server-side topic filter; raw
+            // history is scanned and filtered locally. The raw scan is
+            // capped independently of `request.limit` (which bounds only
+            // MATCHING messages) so a short matching result never looks
+            // like end-of-history.
+            let raw_cap = (request.limit * RAW_SCAN_MULTIPLIER).max(RAW_SCAN_MIN);
+            let mut iter = self
+                .client
+                .iter_messages(peer_ref)
+                .offset_id(request.after_id as i32)
+                .reverse(true);
+            let mut out = Vec::new();
+            let mut max_scanned_id = request.after_id;
+            let mut scanned: usize = 0;
+            let mut has_more = false;
+            while let Some(message) = iter.next().await.map_err(map_invocation_error)? {
+                if cancel.is_cancelled() {
+                    return Err(SourceError::Cancelled);
+                }
+                scanned += 1;
+                let mapped = map_message(&message);
+                max_scanned_id = max_scanned_id.max(mapped.id);
+                // Collect FIRST, then apply the raw cap: the boundary message
+                // must not be scanned past without being returned (it would
+                // never be fetched again).
+                if topic_matches(mapped.topic_id, request.topic_id) {
+                    out.push(mapped);
+                    if out.len() >= request.limit {
+                        has_more = true;
+                        break;
+                    }
+                }
+                if scanned >= raw_cap {
+                    has_more = true;
+                    break;
+                }
+            }
+            Ok(FetchBatch {
+                messages: out,
+                max_scanned_id,
+                has_more,
+            })
+        })
+    }
+
+    fn download<'a>(
+        &'a self,
+        chat_id: i64,
+        message_id: i64,
+        attachment_index: usize,
+        max_bytes: u64,
+        cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            // MTProto messages carry a single media; albums arrive as
+            // separate messages sharing a grouped_id.
+            if attachment_index != 0 {
+                return Err(SourceError::NotFound);
+            }
+            let peer_ref = self.peer_ref(chat_id).await?;
+            let messages = self
+                .client
+                .get_messages_by_id(peer_ref, &[message_id as i32])
+                .await
+                .map_err(map_invocation_error)?;
+            let message = messages
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or(SourceError::NotFound)?;
+            let media = message.media().ok_or(SourceError::NotFound)?;
+            let mut iter = self.client.iter_download(&media);
+            let mut out = Vec::new();
+            while let Some(chunk) = iter.next().await.map_err(map_invocation_error)? {
+                if cancel.is_cancelled() {
+                    return Err(SourceError::Cancelled);
+                }
+                if out.len() + chunk.len() > max_bytes as usize {
+                    return Err(SourceError::TooLarge);
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
+        })
+    }
+
+    fn account_info<'a>(&'a self, cancel: &'a CancellationToken) -> SourceFuture<'a, AccountInfo> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            let user = self.client.get_me().await.map_err(map_invocation_error)?;
+            let display_name = [user.first_name(), user.last_name()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            Ok(AccountInfo {
+                user_id: user.id().bare_id_unchecked(),
+                phone: user.phone().map(str::to_string),
+                display_name,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grammers_client::sender::RpcError;
+
+    fn rpc(name: &str, value: Option<u32>) -> InvocationError {
+        InvocationError::Rpc(RpcError {
+            code: 420,
+            name: name.to_string(),
+            value,
+            caused_by: None,
+        })
+    }
+
+    #[test]
+    fn flood_wait_maps_with_seconds() {
+        let err = map_invocation_error(rpc("FLOOD_WAIT", Some(31)));
+        assert!(matches!(err, SourceError::FloodWait(31)));
+    }
+
+    #[test]
+    fn revoked_session_maps() {
+        for name in ["AUTH_KEY_UNREGISTERED", "AUTH_KEY_INVALID"] {
+            assert!(matches!(
+                map_invocation_error(rpc(name, None)),
+                SourceError::SessionRevoked
+            ));
+        }
+    }
+
+    #[test]
+    fn access_denied_variants_map() {
+        for name in [
+            "USER_NOT_PARTICIPANT",
+            "CHAT_WRITE_FORBIDDEN",
+            "CHANNEL_PRIVATE",
+            "PEER_ID_INVALID",
+        ] {
+            assert!(
+                matches!(
+                    map_invocation_error(rpc(name, None)),
+                    SourceError::AccessDenied
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn not_found_and_generic_map() {
+        assert!(matches!(
+            map_invocation_error(rpc("CHAT_NOT_FOUND", None)),
+            SourceError::NotFound
+        ));
+        assert!(matches!(
+            map_invocation_error(rpc("SOMETHING_ELSE", None)),
+            SourceError::Network(_)
+        ));
+    }
+
+    #[test]
+    fn topic_matching_rules() {
+        assert!(topic_matches(Some(5), None));
+        assert!(topic_matches(None, None));
+        assert!(topic_matches(Some(5), Some(5)));
+        assert!(!topic_matches(Some(5), Some(6)));
+        assert!(!topic_matches(None, Some(5)));
+        assert!(topic_matches(None, Some(GENERAL_TOPIC_ID)));
+        assert!(!topic_matches(Some(5), Some(GENERAL_TOPIC_ID)));
+    }
+}

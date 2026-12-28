@@ -1,0 +1,1921 @@
+//! Importer pipeline, scheduler, run-control and module-lifecycle integration
+//! tests. All Telegram/Mistral edges are mocks: these tests assert the
+//! pipeline's observable behavior (DB state, run rows, uploader/AI calls),
+//! never real network behavior.
+#![cfg(feature = "importer")]
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use rustdepot::database::repositories::importer::{ItemRepo, NewSource, RunRepo, SourceRepo};
+use rustdepot::domain::importer::{
+    ItemStatus, ParserMode, RunStatus, RunTrigger, ScheduleValue, SourceSettings,
+};
+use rustdepot::error::{AppError, Result};
+use rustdepot::modules::importer::attachments::{AttachmentUploader, UploadFuture, UploadedFile};
+use rustdepot::modules::importer::pipeline::Pipeline;
+use rustdepot::modules::importer::providers::{
+    AiError, AiFuture, AiProvider, AiRequest, AiResponse,
+};
+use rustdepot::modules::importer::runner::{RunControl, RunController, RunRegistry};
+use rustdepot::modules::importer::scheduler::Scheduler;
+use rustdepot::modules::importer::sources::{
+    AccountInfo, FetchBatch, FetchRequest, ImportSource, SourceAttachment, SourceChat, SourceError,
+    SourceFuture, SourceMessage, SourceTopic, topic_matches,
+};
+use rustdepot::services::materials;
+use tokio_util::sync::CancellationToken;
+
+// ----- mocks -----
+
+#[derive(Clone, Copy)]
+enum Fail {
+    AccessDenied,
+    Network,
+    SessionRevoked,
+}
+
+impl Fail {
+    fn to_error(self) -> SourceError {
+        match self {
+            Fail::AccessDenied => SourceError::AccessDenied,
+            Fail::Network => SourceError::Network("mock network error".to_string()),
+            Fail::SessionRevoked => SourceError::SessionRevoked,
+        }
+    }
+}
+
+struct MockSource {
+    messages: Mutex<Vec<SourceMessage>>,
+    downloads: Mutex<HashMap<(i64, usize), Vec<u8>>>,
+    fail_access: Mutex<Option<Fail>>,
+    fail_download: Mutex<Option<Fail>>,
+    force_too_large: AtomicBool,
+    block_download: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    fetch_calls: AtomicUsize,
+    download_calls: AtomicUsize,
+    /// Raw messages scanned per fetch call (models the real source's bounded
+    /// raw scan; usize::MAX = uncapped). Lets tests reproduce the
+    /// raw-limit-then-topic-filter boundary.
+    raw_cap: AtomicUsize,
+    /// Panic inside fetch_messages (runner panic-isolation test).
+    panic_on_fetch: AtomicBool,
+    /// Download waits only on the notify, ignoring cancellation (simulates a
+    /// stuck network call so stop-vs-start races become deterministic).
+    ignore_cancel_download: AtomicBool,
+}
+
+impl MockSource {
+    fn new(messages: Vec<SourceMessage>) -> Self {
+        Self {
+            messages: Mutex::new(messages),
+            downloads: Mutex::new(HashMap::new()),
+            fail_access: Mutex::new(None),
+            fail_download: Mutex::new(None),
+            force_too_large: AtomicBool::new(false),
+            block_download: Mutex::new(None),
+            fetch_calls: AtomicUsize::new(0),
+            download_calls: AtomicUsize::new(0),
+            raw_cap: AtomicUsize::new(usize::MAX),
+            panic_on_fetch: AtomicBool::new(false),
+            ignore_cancel_download: AtomicBool::new(false),
+        }
+    }
+
+    fn set_messages(&self, messages: Vec<SourceMessage>) {
+        *self.messages.lock().unwrap() = messages;
+    }
+
+    fn set_raw_cap(&self, cap: usize) {
+        self.raw_cap.store(cap, Ordering::SeqCst);
+    }
+}
+
+impl ImportSource for MockSource {
+    fn kind(&self) -> &'static str {
+        "telegram"
+    }
+
+    fn list_chats<'a>(
+        &'a self,
+        _query: Option<&'a str>,
+        _cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, Vec<SourceChat>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    fn list_topics<'a>(
+        &'a self,
+        _chat_id: i64,
+        _cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, Vec<SourceTopic>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    fn check_access<'a>(
+        &'a self,
+        _chat_id: i64,
+        _topic_id: Option<i64>,
+        _cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            match *self.fail_access.lock().unwrap() {
+                Some(fail) => Err(fail.to_error()),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn fetch_messages<'a>(
+        &'a self,
+        request: FetchRequest,
+        cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, FetchBatch> {
+        Box::pin(async move {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            if self.panic_on_fetch.load(Ordering::SeqCst) {
+                panic!("mock fetch panic");
+            }
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            // Model the real source: scan RAW history ascending, filter by
+            // topic locally, cap the raw scan independently of the matching
+            // limit, and report the scan position + exhaustion honestly.
+            let messages = self.messages.lock().unwrap();
+            let mut raw: Vec<SourceMessage> = messages
+                .iter()
+                .filter(|m| m.id > request.after_id)
+                .cloned()
+                .collect();
+            raw.sort_by_key(|m| m.id);
+            let raw_cap = self.raw_cap.load(Ordering::SeqCst);
+            let mut out = Vec::new();
+            let mut max_scanned_id = request.after_id;
+            let mut scanned = 0usize;
+            let mut has_more = false;
+            for m in raw {
+                scanned += 1;
+                max_scanned_id = max_scanned_id.max(m.id);
+                // Collect FIRST, then apply the raw cap (same order as the
+                // real source): the boundary message must not be scanned past
+                // without being returned.
+                if topic_matches(m.topic_id, request.topic_id) {
+                    out.push(m);
+                    if out.len() >= request.limit {
+                        has_more = true;
+                        break;
+                    }
+                }
+                if scanned >= raw_cap {
+                    has_more = true;
+                    break;
+                }
+            }
+            Ok(FetchBatch {
+                messages: out,
+                max_scanned_id,
+                has_more,
+            })
+        })
+    }
+
+    fn download<'a>(
+        &'a self,
+        _chat_id: i64,
+        message_id: i64,
+        attachment_index: usize,
+        max_bytes: u64,
+        cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            self.download_calls.fetch_add(1, Ordering::SeqCst);
+            let fail_download = *self.fail_download.lock().unwrap();
+            if let Some(fail) = fail_download {
+                return Err(fail.to_error());
+            }
+            let block = self.block_download.lock().unwrap().clone();
+            if let Some(notify) = block {
+                if self.ignore_cancel_download.load(Ordering::SeqCst) {
+                    // Stuck call: only the notify releases it, cancellation
+                    // is ignored until then (deterministic stop races).
+                    notify.notified().await;
+                } else {
+                    tokio::select! {
+                        () = notify.notified() => {}
+                        () = cancel.cancelled() => return Err(SourceError::Cancelled),
+                    }
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            if self.force_too_large.load(Ordering::SeqCst) {
+                return Err(SourceError::TooLarge);
+            }
+            let bytes = {
+                let downloads = self.downloads.lock().unwrap();
+                downloads
+                    .get(&(message_id, attachment_index))
+                    .cloned()
+                    .ok_or(SourceError::NotFound)?
+            };
+            if bytes.len() as u64 > max_bytes {
+                return Err(SourceError::TooLarge);
+            }
+            Ok(bytes)
+        })
+    }
+
+    fn account_info<'a>(&'a self, _cancel: &'a CancellationToken) -> SourceFuture<'a, AccountInfo> {
+        Box::pin(async move {
+            Ok(AccountInfo {
+                user_id: 1,
+                phone: None,
+                display_name: "Mock".to_string(),
+            })
+        })
+    }
+}
+
+struct MockUploader {
+    calls: AtomicUsize,
+    fail: AtomicBool,
+    cancel_on_upload: AtomicBool,
+    cancel: Mutex<Option<CancellationToken>>,
+}
+
+impl MockUploader {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            cancel_on_upload: AtomicBool::new(false),
+            cancel: Mutex::new(None),
+        }
+    }
+}
+
+impl AttachmentUploader for MockUploader {
+    fn upload<'a>(
+        &'a self,
+        _chat_id: i64,
+        meta: &'a SourceAttachment,
+        _bytes: &'a [u8],
+        cancel: &'a CancellationToken,
+    ) -> UploadFuture<'a> {
+        Box::pin(async move {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(AppError::Internal("mock upload failure".into()));
+            }
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.cancel_on_upload.load(Ordering::SeqCst) {
+                if let Some(token) = self.cancel.lock().unwrap().clone() {
+                    token.cancel();
+                }
+                let _ = cancel;
+            }
+            Ok(UploadedFile {
+                file_id: format!("fid-{n}-{}", meta.kind),
+                file_unique_id: format!("fuid-{n}"),
+            })
+        })
+    }
+}
+
+struct MockAi {
+    calls: AtomicUsize,
+    response: Mutex<Option<std::result::Result<AiResponse, AiError>>>,
+    last_user_text: Mutex<Option<String>>,
+}
+
+impl MockAi {
+    fn returning(response: std::result::Result<AiResponse, AiError>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            response: Mutex::new(Some(response)),
+            last_user_text: Mutex::new(None),
+        }
+    }
+}
+
+impl AiProvider for MockAi {
+    fn id(&self) -> &'static str {
+        "mock"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: &'a AiRequest,
+        _cancel: &'a CancellationToken,
+    ) -> AiFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_user_text.lock().unwrap() = Some(request.user_text.clone());
+            self.response
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Err(AiError::Request("no scripted response".into())))
+        })
+    }
+}
+
+// ----- helpers -----
+
+fn message(id: i64, text: &str) -> SourceMessage {
+    SourceMessage {
+        id,
+        date: 1_700_000_000 + id,
+        text: text.to_string(),
+        attachments: Vec::new(),
+        grouped_id: None,
+        topic_id: None,
+    }
+}
+
+fn with_file(id: i64, text: &str, name: &str, mime: &str, kind: &str) -> SourceMessage {
+    let mut m = message(id, text);
+    m.attachments.push(SourceAttachment {
+        file_name: Some(name.to_string()),
+        mime_type: Some(mime.to_string()),
+        size_bytes: Some(4),
+        kind: kind.to_string(),
+    });
+    m
+}
+
+fn album_message(id: i64, grouped_id: i64, text: &str, file: Option<&str>) -> SourceMessage {
+    let mut m = message(id, text);
+    m.grouped_id = Some(grouped_id);
+    if let Some(name) = file {
+        m.attachments.push(SourceAttachment {
+            file_name: Some(name.to_string()),
+            mime_type: Some("application/octet-stream".to_string()),
+            size_bytes: Some(4),
+            kind: "document".to_string(),
+        });
+    }
+    m
+}
+
+const TEMPLATE_POST: &str = "Название: Переезд в новый чат\n\
+     Категория: ChatGPT\n\
+     Модели: ChatGPT, Claude\n\
+     Описание: Перенос контекста между диалогами\n\
+     Использование: Отправить в существующий диалог\n\
+     Язык: RU\n\
+     Статус: Tested";
+
+fn ai_meta_json() -> serde_json::Value {
+    serde_json::json!({
+        "title": "AI Title",
+        "description": "AI description",
+        "categories": ["ChatGPT"],
+        "providers": [],
+        "models": ["Claude"],
+        "language": "en",
+        "tags": [],
+        "declared_status": null,
+        "usage": null,
+        "version": null
+    })
+}
+
+fn ok_ai_response(json: serde_json::Value) -> std::result::Result<AiResponse, AiError> {
+    Ok(AiResponse {
+        content_json: json,
+        prompt_tokens: 10,
+        completion_tokens: 5,
+    })
+}
+
+struct Fixture {
+    db: TestDb,
+    source: Arc<MockSource>,
+    uploader: Arc<MockUploader>,
+    ai: Arc<MockAi>,
+    source_id: i64,
+}
+
+impl Fixture {
+    async fn new(messages: Vec<SourceMessage>) -> Self {
+        let db = setup().await;
+        let source = Arc::new(MockSource::new(messages));
+        let uploader = Arc::new(MockUploader::new());
+        let ai = Arc::new(MockAi::returning(ok_ai_response(ai_meta_json())));
+        let source_id = create_source(&db, ParserMode::Template, false).await;
+        Self {
+            db,
+            source,
+            uploader,
+            ai,
+            source_id,
+        }
+    }
+
+    fn pipeline(&self) -> Pipeline {
+        Pipeline::new(
+            self.db.pool.clone(),
+            OWNER_ID,
+            self.uploader.clone(),
+            Some(self.ai.clone()),
+        )
+        .with_source("telegram", self.source.clone())
+    }
+
+    async fn set_mode(&self, mode: ParserMode, allow_ai: bool) {
+        let mut conn = self.db.conn().await;
+        let source = SourceRepo::require(&mut conn, self.source_id)
+            .await
+            .expect("source");
+        SourceRepo::update_settings(
+            &mut conn,
+            self.source_id,
+            &SourceSettings {
+                parser_mode: mode,
+                schedule: ScheduleValue::Manual,
+                enabled: source.enabled,
+                allow_ai,
+                fallback_category_id: source.fallback_category_id,
+            },
+        )
+        .await
+        .expect("settings");
+    }
+
+    async fn enable_ai_instance(&self) {
+        rustdepot::services::importer::set_ai_enabled(&self.db.pool, OWNER_ID, true)
+            .await
+            .expect("ai setting");
+    }
+
+    async fn run(&self) -> rustdepot::modules::importer::pipeline::RunSummary {
+        self.pipeline()
+            .run_source(
+                self.source_id,
+                RunTrigger::Manual,
+                &CancellationToken::new(),
+            )
+            .await
+    }
+
+    async fn material_count(&self) -> i64 {
+        let mut conn = self.db.conn().await;
+        sqlx::query_scalar("SELECT COUNT(*) FROM materials")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count")
+    }
+
+    async fn item(&self, message_id: i64) -> rustdepot::domain::importer::ImportItem {
+        let mut conn = self.db.conn().await;
+        ItemRepo::require_by_message(&mut conn, self.source_id, message_id)
+            .await
+            .expect("item")
+    }
+
+    async fn source_row(&self) -> rustdepot::domain::importer::ImportSource {
+        let mut conn = self.db.conn().await;
+        SourceRepo::require(&mut conn, self.source_id)
+            .await
+            .expect("source row")
+    }
+}
+
+async fn create_source(db: &TestDb, mode: ParserMode, allow_ai: bool) -> i64 {
+    create_source_chat(db, mode, allow_ai, -100500).await
+}
+
+async fn create_source_chat(db: &TestDb, mode: ParserMode, allow_ai: bool, chat_id: i64) -> i64 {
+    let mut conn = db.conn().await;
+    let source = SourceRepo::create(
+        &mut conn,
+        NewSource {
+            kind: "telegram",
+            chat_id,
+            chat_title: "Test Channel",
+            chat_username: Some("testchannel"),
+            topic_id: None,
+            topic_title: "",
+        },
+    )
+    .await
+    .expect("create source");
+    SourceRepo::update_settings(
+        &mut conn,
+        source.id,
+        &SourceSettings {
+            parser_mode: mode,
+            schedule: ScheduleValue::Manual,
+            enabled: true,
+            allow_ai,
+            fallback_category_id: None,
+        },
+    )
+    .await
+    .expect("source settings");
+    source.id
+}
+
+// ----- pipeline tests -----
+
+#[tokio::test]
+async fn template_import_creates_unpublished_draft_with_relations() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    let summary = fx.run().await;
+    assert_eq!(summary.status, RunStatus::Ok);
+    assert_eq!(summary.counters.fetched, 1);
+    assert_eq!(summary.counters.imported, 1);
+
+    let mut conn = fx.db.conn().await;
+    let material_id = fx.item(1).await.material_id.expect("material link");
+    let material =
+        rustdepot::database::repositories::materials::MaterialRepo::require(&mut conn, material_id)
+            .await
+            .expect("material");
+    assert!(
+        !material.is_published,
+        "imports must stay unpublished drafts"
+    );
+    assert_eq!(material.title, "Переезд в новый чат");
+    assert!(material.description.contains("Перенос контекста"));
+    assert!(
+        material
+            .description
+            .contains("Отправить в существующий диалог")
+    );
+    let category_ids =
+        rustdepot::database::repositories::materials::MaterialRepo::list_category_ids(
+            &mut conn,
+            material_id,
+        )
+        .await
+        .expect("categories");
+    assert!(!category_ids.is_empty(), "ChatGPT/Claude must resolve");
+    assert!(material.status_id.is_some(), "Status: Tested must resolve");
+
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Imported);
+    let source = fx.source_row().await;
+    assert_eq!(source.last_message_id, 1, "high-water mark advanced");
+    assert!(source.last_sync_at.is_some());
+
+    let run = RunRepo::require(&mut conn, summary.run_id)
+        .await
+        .expect("run row");
+    assert_eq!(run.status(), RunStatus::Ok);
+    assert_eq!(run.imported, 1);
+}
+
+#[tokio::test]
+async fn reimport_is_idempotent() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    fx.run().await;
+    let second = fx.run().await;
+    assert_eq!(second.status, RunStatus::Ok);
+    assert_eq!(second.counters.imported, 0);
+    assert_eq!(fx.material_count().await, 1, "no duplicate materials");
+}
+
+#[tokio::test]
+async fn auto_mode_makes_no_ai_call_after_complete_template() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    fx.set_mode(ParserMode::Auto, true).await;
+    fx.enable_ai_instance().await;
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.imported, 1);
+    assert_eq!(
+        fx.ai.calls.load(Ordering::SeqCst),
+        0,
+        "AI must not be called"
+    );
+}
+
+#[tokio::test]
+async fn auto_mode_uses_ai_only_when_template_incomplete_and_never_sends_attachment_text() {
+    // Unstructured text: the template parser finds no fields.
+    let mut post = with_file(
+        1,
+        "Just a raw note about ChatGPT and Claude",
+        "secret.txt",
+        "text/plain",
+        "document",
+    );
+    post.attachments[0].size_bytes = Some(11);
+    let fx = Fixture::new(vec![post]).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"TOP SECRET FILE CONTENT".to_vec());
+    fx.set_mode(ParserMode::Auto, true).await;
+    fx.enable_ai_instance().await;
+
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.imported, 1, "AI result must be imported");
+    assert_eq!(fx.ai.calls.load(Ordering::SeqCst), 1);
+    let sent = fx.ai.last_user_text.lock().unwrap().clone().unwrap();
+    assert!(sent.contains("Just a raw note"));
+    assert!(
+        !sent.contains("TOP SECRET"),
+        "attachment contents must never reach the AI provider"
+    );
+    // Usage was recorded for budget enforcement.
+    let usage = rustdepot::services::importer::ai_usage_today(&fx.db.pool)
+        .await
+        .expect("usage")
+        .expect("usage row");
+    assert_eq!(usage.requests, 1);
+}
+
+#[tokio::test]
+async fn ai_mode_without_consent_skips_and_never_calls_ai() {
+    let fx = Fixture::new(vec![message(1, "raw unstructured text")]).await;
+    fx.set_mode(ParserMode::Ai, false).await;
+    fx.enable_ai_instance().await;
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.skipped, 1);
+    assert_eq!(fx.ai.calls.load(Ordering::SeqCst), 0);
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Skipped);
+    assert_eq!(item.error, "ai_not_consented");
+    assert_eq!(fx.material_count().await, 0);
+}
+
+#[tokio::test]
+async fn ai_mode_invalid_json_fails_item_and_exhausts_attempts() {
+    let fx = Fixture::new(vec![message(1, "raw text")]).await;
+    // Invalid per the strict schema/validation: title must be a string.
+    *fx.ai.response.lock().unwrap() = Some(ok_ai_response(serde_json::json!({
+        "title": 123,
+        "description": "x",
+        "categories": [],
+        "providers": [],
+        "models": [],
+        "language": null,
+        "tags": [],
+        "declared_status": null,
+        "usage": null,
+        "version": null
+    })));
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+
+    for expected_attempts in 1..=3 {
+        let summary = fx.run().await;
+        assert_eq!(summary.counters.failed, 1);
+        let item = fx.item(1).await;
+        assert_eq!(item.status(), ItemStatus::Failed);
+        assert!(
+            item.error.starts_with("ai:"),
+            "unexpected error: {}",
+            item.error
+        );
+        assert_eq!(item.attempts, expected_attempts);
+        // The scripted response is consumed; refill for the next run.
+        *fx.ai.response.lock().unwrap() = Some(ok_ai_response(serde_json::json!({
+            "title": 123, "description": "x", "categories": [], "providers": [],
+            "models": [], "language": null, "tags": [], "declared_status": null,
+            "usage": null, "version": null
+        })));
+    }
+    assert_eq!(fx.material_count().await, 0);
+
+    // Attempts exhausted: further runs do not reprocess the message.
+    let fourth = fx.run().await;
+    assert_eq!(fourth.counters.failed, 0);
+    assert_eq!(
+        fourth.counters.fetched, 0,
+        "message is below the high-water mark"
+    );
+    assert_eq!(fx.item(1).await.attempts, 3);
+}
+
+#[tokio::test]
+async fn album_imports_as_one_material_with_all_files() {
+    let messages = vec![
+        album_message(1, 77, TEMPLATE_POST, None),
+        album_message(2, 77, "", Some("a.bin")),
+        album_message(3, 77, "", Some("b.bin")),
+    ];
+    let fx = Fixture::new(messages).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((2, 0), b"aaaa".to_vec());
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((3, 0), b"bbbb".to_vec());
+
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.imported, 1, "one logical post");
+    assert_eq!(summary.counters.fetched, 3);
+    assert_eq!(fx.material_count().await, 1);
+    assert_eq!(fx.uploader.calls.load(Ordering::SeqCst), 2);
+
+    let primary = fx.item(1).await;
+    assert_eq!(primary.status(), ItemStatus::Imported);
+    let mut conn = fx.db.conn().await;
+    let files = ItemRepo::list_files(&mut conn, primary.id)
+        .await
+        .expect("files");
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| !f.is_rejected()));
+    let material_files = rustdepot::database::repositories::materials::MaterialRepo::list_files(
+        &mut conn,
+        primary.material_id.unwrap(),
+    )
+    .await
+    .expect("material files");
+    assert_eq!(material_files.len(), 2, "both album files on the material");
+
+    for id in [2u64, 3] {
+        let member = fx.item(id as i64).await;
+        assert_eq!(member.status(), ItemStatus::Skipped);
+        assert_eq!(member.error, "album_merged");
+    }
+}
+
+#[tokio::test]
+async fn album_spanning_fetch_batches_is_merged() {
+    let messages = vec![
+        album_message(1, 55, TEMPLATE_POST, None),
+        album_message(2, 55, "", Some("a.bin")),
+        album_message(3, 55, "", Some("b.bin")),
+        message(4, TEMPLATE_POST),
+    ];
+    let fx = Fixture::new(messages).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((2, 0), b"aaaa".to_vec());
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((3, 0), b"bbbb".to_vec());
+
+    let summary = fx
+        .pipeline()
+        .with_fetch_batch(2)
+        .run_source(fx.source_id, RunTrigger::Manual, &CancellationToken::new())
+        .await;
+    assert_eq!(summary.status, RunStatus::Ok);
+    assert_eq!(summary.counters.imported, 2, "album + single");
+    assert_eq!(fx.material_count().await, 2);
+    assert_eq!(fx.uploader.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fx.item(2).await.error, "album_merged");
+    assert_eq!(fx.item(3).await.error, "album_merged");
+}
+
+#[tokio::test]
+async fn restart_resumes_from_oldest_unprocessed_message() {
+    // Message 2 fails on the first run (download error), 1 and 3 import.
+    let messages = vec![
+        message(1, TEMPLATE_POST),
+        with_file(
+            2,
+            TEMPLATE_POST,
+            "f.bin",
+            "application/octet-stream",
+            "document",
+        ),
+        message(3, TEMPLATE_POST),
+    ];
+    let fx = Fixture::new(messages).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((2, 0), b"data".to_vec());
+    *fx.source.fail_download.lock().unwrap() = Some(Fail::Network);
+
+    let first = fx.run().await;
+    assert_eq!(first.counters.imported, 2);
+    assert_eq!(first.counters.failed, 1);
+    assert_eq!(fx.item(2).await.status(), ItemStatus::Failed);
+
+    // "Restart": the failure is fixed; the run must resume at message 2.
+    *fx.source.fail_download.lock().unwrap() = None;
+    let second = fx.run().await;
+    assert_eq!(second.status, RunStatus::Ok);
+    assert_eq!(second.counters.imported, 1, "only message 2 remained");
+    assert_eq!(fx.item(2).await.status(), ItemStatus::Imported);
+    assert_eq!(fx.material_count().await, 3);
+}
+
+#[tokio::test]
+async fn cancellation_mid_run_leaves_no_material_and_no_committed_progress() {
+    let messages = vec![
+        with_file(
+            1,
+            TEMPLATE_POST,
+            "a.bin",
+            "application/octet-stream",
+            "document",
+        ),
+        message(2, TEMPLATE_POST),
+    ];
+    let fx = Fixture::new(messages).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    // The uploader cancels the run token on the first upload.
+    fx.uploader.cancel_on_upload.store(true, Ordering::SeqCst);
+    *fx.uploader.cancel.lock().unwrap() = Some(CancellationToken::new());
+    let token = fx.uploader.cancel.lock().unwrap().clone().unwrap();
+
+    let summary = fx
+        .pipeline()
+        .run_source(fx.source_id, RunTrigger::Manual, &token)
+        .await;
+    assert_eq!(summary.status, RunStatus::Cancelled);
+    assert_eq!(
+        fx.material_count().await,
+        0,
+        "cancelled group must not commit"
+    );
+}
+
+#[tokio::test]
+async fn pre_cancelled_run_does_nothing() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    let token = CancellationToken::new();
+    token.cancel();
+    let summary = fx
+        .pipeline()
+        .run_source(fx.source_id, RunTrigger::Manual, &token)
+        .await;
+    assert_eq!(summary.status, RunStatus::Cancelled);
+    assert_eq!(summary.counters.fetched, 0);
+    assert_eq!(fx.material_count().await, 0);
+}
+
+#[tokio::test]
+async fn source_edit_flags_item_and_preserves_manual_material_edits() {
+    // Message 1 fails first (so the next run re-fetches from id 0 and sees
+    // the edited message 2), message 2 imports.
+    let messages = vec![
+        with_file(
+            1,
+            TEMPLATE_POST,
+            "f.bin",
+            "application/octet-stream",
+            "document",
+        ),
+        message(2, TEMPLATE_POST),
+    ];
+    let fx = Fixture::new(messages).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    *fx.source.fail_download.lock().unwrap() = Some(Fail::Network);
+    fx.run().await;
+    assert_eq!(fx.item(2).await.status(), ItemStatus::Imported);
+
+    // Admin manually edits the imported material.
+    let material_id = fx.item(2).await.material_id.unwrap();
+    materials::update_content(
+        &fx.db.pool,
+        OWNER_ID,
+        material_id,
+        "Manual admin title",
+        "Manual admin description",
+        None,
+        None,
+    )
+    .await
+    .expect("manual edit");
+
+    // The source post changes; the download failure is fixed.
+    *fx.source.fail_download.lock().unwrap() = None;
+    fx.source.set_messages(vec![
+        with_file(
+            1,
+            TEMPLATE_POST,
+            "f.bin",
+            "application/octet-stream",
+            "document",
+        ),
+        message(
+            2,
+            "Название: Changed by source\nКатегория: ChatGPT\nОписание: New text",
+        ),
+    ]);
+
+    let second = fx.run().await;
+    assert_eq!(second.status, RunStatus::Ok);
+    assert_eq!(fx.item(1).await.status(), ItemStatus::Imported);
+
+    // Message 2 was re-fetched, detected as edited, and NOT re-imported.
+    let item2 = fx.item(2).await;
+    assert_eq!(item2.status(), ItemStatus::Imported);
+    assert_eq!(item2.error, "source_edited");
+    assert_eq!(item2.material_id, Some(material_id));
+    let mut conn = fx.db.conn().await;
+    let material =
+        rustdepot::database::repositories::materials::MaterialRepo::require(&mut conn, material_id)
+            .await
+            .expect("material");
+    assert_eq!(
+        material.title, "Manual admin title",
+        "manual edits must survive source changes"
+    );
+    assert_eq!(fx.material_count().await, 2, "no duplicate material");
+}
+
+#[tokio::test]
+async fn zip_bomb_is_rejected_but_material_is_created_without_it() {
+    // 1 MB of zeros compresses far below the allowed ratio.
+    let bomb = vec![0u8; 1024 * 1024];
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    use std::io::Write;
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("bomb.txt", options).expect("start");
+    writer.write_all(&bomb).expect("write");
+    let zip_bytes = writer.finish().expect("finish").into_inner();
+
+    let fx = Fixture::new(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "pack.zip",
+        "application/zip",
+        "document",
+    )])
+    .await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), zip_bytes);
+
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.imported, 1);
+    assert_eq!(
+        fx.uploader.calls.load(Ordering::SeqCst),
+        0,
+        "rejected file not uploaded"
+    );
+    let item = fx.item(1).await;
+    let mut conn = fx.db.conn().await;
+    let files = ItemRepo::list_files(&mut conn, item.id)
+        .await
+        .expect("files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].safety, "rejected:zip_bomb_ratio");
+}
+
+#[tokio::test]
+async fn multi_file_message_imports_all_files() {
+    let mut post = with_file(
+        1,
+        TEMPLATE_POST,
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    );
+    post.attachments.push(SourceAttachment {
+        file_name: Some("b.bin".to_string()),
+        mime_type: Some("application/octet-stream".to_string()),
+        size_bytes: Some(4),
+        kind: "document".to_string(),
+    });
+    let fx = Fixture::new(vec![post]).await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"aaaa".to_vec());
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 1), b"bbbb".to_vec());
+
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.imported, 1);
+    assert_eq!(fx.uploader.calls.load(Ordering::SeqCst), 2);
+    let item = fx.item(1).await;
+    let mut conn = fx.db.conn().await;
+    let files = rustdepot::database::repositories::materials::MaterialRepo::list_files(
+        &mut conn,
+        item.material_id.unwrap(),
+    )
+    .await
+    .expect("files");
+    assert_eq!(files.len(), 2);
+}
+
+#[tokio::test]
+async fn too_large_download_is_rejected_and_recorded() {
+    let fx = Fixture::new(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "big.bin",
+        "application/octet-stream",
+        "document",
+    )])
+    .await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    fx.source.force_too_large.store(true, Ordering::SeqCst);
+
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.imported, 1, "material still created");
+    assert_eq!(fx.uploader.calls.load(Ordering::SeqCst), 0);
+    let item = fx.item(1).await;
+    let mut conn = fx.db.conn().await;
+    let files = ItemRepo::list_files(&mut conn, item.id)
+        .await
+        .expect("files");
+    assert_eq!(files[0].safety, "rejected:too_large");
+}
+
+#[tokio::test]
+async fn access_denied_fails_the_run_with_recorded_error() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    *fx.source.fail_access.lock().unwrap() = Some(Fail::AccessDenied);
+    let summary = fx.run().await;
+    assert_eq!(summary.status, RunStatus::Failed);
+    assert!(summary.error.contains("access") || summary.error.contains("Access"));
+    assert_eq!(fx.material_count().await, 0);
+    let mut conn = fx.db.conn().await;
+    let run = RunRepo::require(&mut conn, summary.run_id)
+        .await
+        .expect("run");
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert!(!run.error.is_empty());
+}
+
+#[tokio::test]
+async fn revoked_session_fails_the_run() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    *fx.source.fail_access.lock().unwrap() = Some(Fail::SessionRevoked);
+    let summary = fx.run().await;
+    assert_eq!(summary.status, RunStatus::Failed);
+    assert!(summary.error.contains("revoked"));
+}
+
+#[tokio::test]
+async fn unavailable_source_kind_fails_the_run() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    // Pipeline without any registered source client.
+    let pipeline = Pipeline::new(fx.db.pool.clone(), OWNER_ID, fx.uploader.clone(), None);
+    let summary = pipeline
+        .run_source(fx.source_id, RunTrigger::Manual, &CancellationToken::new())
+        .await;
+    assert_eq!(summary.status, RunStatus::Failed);
+    assert!(summary.error.contains("not available"));
+}
+
+#[tokio::test]
+async fn incomplete_metadata_is_skipped_without_inventing_values() {
+    let fx = Fixture::new(vec![message(1, "just some chatter without any fields")]).await;
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.skipped, 1);
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Skipped);
+    assert_eq!(item.error, "incomplete_metadata");
+    assert_eq!(fx.material_count().await, 0);
+}
+
+#[tokio::test]
+async fn unknown_category_skips_unless_fallback_configured() {
+    let post = "Название: T\nКатегория: NoSuchCategory\nОписание: D";
+    let fx = Fixture::new(vec![message(1, post)]).await;
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.skipped, 1);
+    assert_eq!(fx.item(1).await.error, "no_category_match");
+
+    // With a fallback category the same post imports.
+    let mut conn = fx.db.conn().await;
+    let categories =
+        rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+            .await
+            .expect("categories");
+    let source = SourceRepo::require(&mut conn, fx.source_id)
+        .await
+        .expect("source");
+    SourceRepo::update_settings(
+        &mut conn,
+        fx.source_id,
+        &SourceSettings {
+            parser_mode: ParserMode::Template,
+            schedule: ScheduleValue::Manual,
+            enabled: true,
+            allow_ai: false,
+            fallback_category_id: Some(categories[0].id),
+        },
+    )
+    .await
+    .expect("settings");
+    drop(conn);
+    let _ = source;
+
+    // Reset the skipped item so it is reprocessed.
+    let mut conn = fx.db.conn().await;
+    let item = fx.item(1).await;
+    ItemRepo::reset_to_pending(&mut conn, item.id)
+        .await
+        .expect("reset");
+    drop(conn);
+
+    let second = fx.run().await;
+    assert_eq!(second.counters.imported, 1);
+}
+
+// ----- run controller tests -----
+
+#[tokio::test]
+async fn controller_rejects_overlapping_runs_and_stops_cleanly() {
+    let fx = Fixture::new(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    )])
+    .await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    *fx.source.block_download.lock().unwrap() = Some(notify.clone());
+
+    let controller = RunController::new(Arc::new(fx.pipeline()), Arc::new(RunRegistry::new(2)));
+    controller
+        .start_run(fx.source_id, RunTrigger::Manual)
+        .expect("first run");
+    // Wait until the run is actually blocked in the download.
+    for _ in 0..50 {
+        if fx.source.fetch_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let overlap = controller.start_run(fx.source_id, RunTrigger::Manual);
+    assert!(overlap.is_err(), "overlapping run must be rejected");
+    assert!(controller.registry().is_running(fx.source_id));
+
+    assert!(controller.stop_run(fx.source_id).await, "run was active");
+    assert!(!controller.registry().is_running(fx.source_id));
+    assert!(
+        !controller.stop_run(fx.source_id).await,
+        "second stop is a no-op"
+    );
+    assert_eq!(
+        fx.material_count().await,
+        0,
+        "cancelled run committed nothing"
+    );
+}
+
+#[tokio::test]
+async fn controller_enforces_global_concurrency_bound() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    let other_source_id = create_source_chat(&fx.db, ParserMode::Template, false, -100601).await;
+    let notify = Arc::new(tokio::sync::Notify::new());
+    *fx.source.block_download.lock().unwrap() = Some(notify.clone());
+    // No downloads in these messages; block via access check instead is not
+    // possible, so use a source whose fetch blocks: reuse block_download with
+    // an attachment message.
+    fx.source.set_messages(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    )]);
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+
+    let controller = RunController::new(Arc::new(fx.pipeline()), Arc::new(RunRegistry::new(1)));
+    controller
+        .start_run(fx.source_id, RunTrigger::Manual)
+        .expect("first run takes the only permit");
+    for _ in 0..50 {
+        if fx.source.fetch_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let second = controller.start_run(other_source_id, RunTrigger::Manual);
+    assert!(
+        second.is_err(),
+        "global concurrency bound must reject the second run"
+    );
+    controller.stop_all().await;
+}
+
+// ----- scheduler tests -----
+
+struct FakeControl {
+    calls: Mutex<Vec<(i64, RunTrigger)>>,
+    running: Mutex<Vec<i64>>,
+}
+
+impl RunControl for FakeControl {
+    fn start_run(&self, source_id: i64, trigger: RunTrigger) -> Result<()> {
+        self.calls.lock().unwrap().push((source_id, trigger));
+        Ok(())
+    }
+
+    fn is_running(&self, source_id: i64) -> bool {
+        self.running.lock().unwrap().contains(&source_id)
+    }
+}
+
+async fn create_scheduled_source(db: &TestDb, schedule: ScheduleValue, chat_id: i64) -> i64 {
+    let mut conn = db.conn().await;
+    let source = SourceRepo::create(
+        &mut conn,
+        NewSource {
+            kind: "telegram",
+            chat_id,
+            chat_title: "Scheduled",
+            chat_username: None,
+            topic_id: None,
+            topic_title: "",
+        },
+    )
+    .await
+    .expect("source");
+    SourceRepo::update_settings(
+        &mut conn,
+        source.id,
+        &SourceSettings {
+            parser_mode: ParserMode::Template,
+            schedule,
+            enabled: true,
+            allow_ai: false,
+            fallback_category_id: None,
+        },
+    )
+    .await
+    .expect("settings");
+    source.id
+}
+
+#[tokio::test]
+async fn scheduler_launches_only_due_sources() {
+    let db = setup().await;
+    let now = rustdepot::domain::now_unix();
+    // Interval source whose last run finished long ago: due.
+    let due_id = create_scheduled_source(&db, ScheduleValue::Interval(300), -100901).await;
+    // Interval source that just finished: not due.
+    let fresh_id = create_scheduled_source(&db, ScheduleValue::Interval(300), -100902).await;
+    // Manual source: never auto-launched.
+    let manual_id = create_scheduled_source(&db, ScheduleValue::Manual, -100903).await;
+    {
+        let mut conn = db.conn().await;
+        RunRepo::start(&mut conn, due_id, RunTrigger::Manual)
+            .await
+            .expect("run");
+        RunRepo::finish(&mut conn, 1, RunStatus::Ok, Default::default(), "")
+            .await
+            .expect("finish");
+        // Move the finish far into the past for the due source.
+        sqlx::query("UPDATE import_runs SET finished_at = ?1 WHERE source_id = ?2")
+            .bind(now - 1000)
+            .bind(due_id)
+            .execute(&mut *conn)
+            .await
+            .expect("age run");
+        RunRepo::start(&mut conn, fresh_id, RunTrigger::Manual)
+            .await
+            .expect("run");
+        sqlx::query("UPDATE import_runs SET status = 'ok', finished_at = ?1 WHERE source_id = ?2")
+            .bind(now)
+            .bind(fresh_id)
+            .execute(&mut *conn)
+            .await
+            .expect("fresh run");
+    }
+
+    let control = Arc::new(FakeControl {
+        calls: Mutex::new(Vec::new()),
+        running: Mutex::new(Vec::new()),
+    });
+    let scheduler = Scheduler::new(db.pool.clone(), control.clone(), CancellationToken::new());
+    scheduler.tick_once().await.expect("tick");
+
+    let calls = control.calls.lock().unwrap();
+    assert!(
+        calls.contains(&(due_id, RunTrigger::Schedule)),
+        "due interval source must launch: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(id, _)| *id == fresh_id),
+        "fresh source must not launch"
+    );
+    assert!(
+        !calls.iter().any(|(id, _)| *id == manual_id),
+        "manual source must never auto-launch"
+    );
+}
+
+#[tokio::test]
+async fn scheduler_skips_sources_with_running_imports() {
+    let db = setup().await;
+    let now = rustdepot::domain::now_unix();
+    let source_id = create_scheduled_source(&db, ScheduleValue::Interval(300), -100904).await;
+    {
+        let mut conn = db.conn().await;
+        RunRepo::start(&mut conn, source_id, RunTrigger::Manual)
+            .await
+            .expect("run");
+        sqlx::query("UPDATE import_runs SET status = 'ok', finished_at = ?1 WHERE source_id = ?2")
+            .bind(now - 1000)
+            .bind(source_id)
+            .execute(&mut *conn)
+            .await
+            .expect("age");
+    }
+    let control = Arc::new(FakeControl {
+        calls: Mutex::new(Vec::new()),
+        running: Mutex::new(vec![source_id]),
+    });
+    let scheduler = Scheduler::new(db.pool.clone(), control.clone(), CancellationToken::new());
+    scheduler.tick_once().await.expect("tick");
+    assert!(control.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scheduler_respects_cancellation() {
+    let db = setup().await;
+    let control = Arc::new(FakeControl {
+        calls: Mutex::new(Vec::new()),
+        running: Mutex::new(Vec::new()),
+    });
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let scheduler = Scheduler::new(db.pool.clone(), control.clone(), cancel);
+    scheduler.tick_once().await.expect("tick");
+    assert!(control.calls.lock().unwrap().is_empty());
+}
+
+// ----- module lifecycle tests -----
+
+fn module_context(db: &TestDb) -> rustdepot::modules::ModuleContext {
+    rustdepot::modules::ModuleContext {
+        pool: db.pool.clone(),
+        config: Arc::new(db.config.clone()),
+        bot: telers::Bot::new("123456:test-token"),
+    }
+}
+
+#[tokio::test]
+async fn module_starts_without_telegram_keys_and_stops_cleanly() {
+    use rustdepot::modules::Module;
+    let db = setup().await;
+    let module = rustdepot::modules::importer::ImporterModule::new(db.pool.clone(), &db.config);
+    let ctx = module_context(&db);
+
+    assert_eq!(module.state(), rustdepot::modules::ModuleState::Disabled);
+    module.start(&ctx).await.expect("start without keys");
+    assert_eq!(module.state(), rustdepot::modules::ModuleState::Idle);
+    let diag = module.diagnostics();
+    assert!(
+        diag.iter()
+            .any(|(k, v)| k == "importer.diag.scheduler" && v == "running")
+    );
+    #[cfg(feature = "importer-telegram")]
+    assert!(
+        diag.iter()
+            .any(|(k, v)| k == "importer.diag.telegram" && v == "not_configured")
+    );
+
+    // Idempotent start: no duplicate runtime.
+    module.start(&ctx).await.expect("second start");
+    assert_eq!(module.state(), rustdepot::modules::ModuleState::Idle);
+
+    module.stop().await.expect("stop");
+    assert_eq!(module.state(), rustdepot::modules::ModuleState::Disabled);
+    let diag = module.diagnostics();
+    assert!(
+        diag.iter()
+            .any(|(k, v)| k == "importer.diag.scheduler" && v == "stopped")
+    );
+    assert!(module.controller().is_none(), "runtime released");
+
+    // Re-enable works and still leaves exactly one runtime.
+    module.start(&ctx).await.expect("restart");
+    assert_eq!(module.state(), rustdepot::modules::ModuleState::Idle);
+    module.stop().await.expect("stop again");
+    assert_eq!(module.state(), rustdepot::modules::ModuleState::Disabled);
+}
+
+#[tokio::test]
+async fn manager_enable_disable_cycles_leave_no_background_work() {
+    let db = setup().await;
+    let manager = rustdepot::modules::registry::build(db.pool.clone(), &db.config);
+    let ctx = module_context(&db);
+
+    for _ in 0..3 {
+        manager.enable("importer", &ctx).await.expect("enable");
+        let statuses = manager.statuses().await;
+        let status = statuses
+            .iter()
+            .find(|s| s.descriptor.id == "importer")
+            .expect("importer status");
+        assert!(status.enabled);
+        assert_eq!(status.state, rustdepot::modules::ModuleState::Idle);
+        assert!(
+            status
+                .diagnostics
+                .iter()
+                .any(|(k, v)| k == "importer.diag.active_runs" && v == "0")
+        );
+        manager.disable("importer").await.expect("disable");
+        let statuses = manager.statuses().await;
+        let status = statuses
+            .iter()
+            .find(|s| s.descriptor.id == "importer")
+            .expect("importer status");
+        assert!(!status.enabled);
+        assert_eq!(status.state, rustdepot::modules::ModuleState::Disabled);
+        assert!(
+            status
+                .diagnostics
+                .iter()
+                .any(|(k, v)| k == "importer.diag.scheduler" && v == "stopped"),
+            "no scheduler may survive disable: {:?}",
+            status.diagnostics
+        );
+    }
+}
+
+#[tokio::test]
+async fn module_manual_run_requires_running_module() {
+    let db = setup().await;
+    let module = rustdepot::modules::importer::ImporterModule::new(db.pool.clone(), &db.config);
+    let err = module.start_run(1).unwrap_err();
+    assert!(matches!(err, AppError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn ai_mode_provider_error_fails_item_with_recorded_reason() {
+    let fx = Fixture::new(vec![message(1, "raw text")]).await;
+    *fx.ai.response.lock().unwrap() = Some(Err(AiError::Request("provider unreachable".into())));
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.failed, 1);
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Failed);
+    assert!(item.error.contains("ai:"), "error recorded: {}", item.error);
+    assert_eq!(fx.material_count().await, 0);
+}
+
+#[tokio::test]
+async fn auto_mode_keeps_working_when_ai_fails() {
+    // Template finds title+description but no category names (incomplete),
+    // so Auto would call AI; the AI fails and the template result must
+    // still be imported through the source's fallback category.
+    let post = "Название: Fallback Title\nОписание: Fallback description text";
+    let fx = Fixture::new(vec![message(1, post)]).await;
+    *fx.ai.response.lock().unwrap() = Some(Err(AiError::RateLimited));
+    fx.set_mode(ParserMode::Auto, true).await;
+    fx.enable_ai_instance().await;
+    // Configure a fallback category.
+    {
+        let mut conn = fx.db.conn().await;
+        let categories =
+            rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+                .await
+                .expect("categories");
+        let source = SourceRepo::require(&mut conn, fx.source_id)
+            .await
+            .expect("source");
+        SourceRepo::update_settings(
+            &mut conn,
+            fx.source_id,
+            &SourceSettings {
+                parser_mode: ParserMode::Auto,
+                schedule: ScheduleValue::Manual,
+                enabled: true,
+                allow_ai: true,
+                fallback_category_id: Some(categories[0].id),
+            },
+        )
+        .await
+        .expect("settings");
+        let _ = source;
+    }
+
+    let summary = fx.run().await;
+    assert_eq!(fx.ai.calls.load(Ordering::SeqCst), 1, "AI was tried");
+    assert_eq!(
+        summary.counters.imported, 1,
+        "template result imported despite AI failure: {summary:?}"
+    );
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Imported);
+}
+
+#[tokio::test]
+async fn disabled_module_spawns_no_background_tasks() {
+    let db = setup().await;
+    let manager = rustdepot::modules::registry::build(db.pool.clone(), &db.config);
+    let ctx = rustdepot::modules::ModuleContext {
+        pool: db.pool.clone(),
+        config: std::sync::Arc::new(db.config.clone()),
+        bot: telers::Bot::new("123456:test-token"),
+    };
+
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let before = metrics.num_alive_tasks();
+    // Disabled by default: start_all must not spawn anything. Unrelated
+    // runtime tasks may exit between measurements, so assert no NEW tasks
+    // appeared rather than an exact total.
+    manager.start_all(&ctx).await;
+    let after_disabled = metrics.num_alive_tasks();
+    assert!(
+        after_disabled <= before,
+        "no tasks may spawn for a disabled module ({before} -> {after_disabled})"
+    );
+
+    // Enabled: exactly the scheduler task appears.
+    rustdepot::services::settings::set_module_enabled(&db.pool, "importer", true)
+        .await
+        .unwrap();
+    manager.start_all(&ctx).await;
+    let after_enabled = metrics.num_alive_tasks();
+    assert!(
+        after_enabled > after_disabled,
+        "enabled module runs its scheduler ({after_disabled} -> {after_enabled})"
+    );
+
+    // Disabled again: the scheduler task is gone. (Other unrelated runtime
+    // tasks may finish on their own between measurements, so assert the
+    // module's own task count dropped rather than an exact total.)
+    manager.stop_all().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after_stop = metrics.num_alive_tasks();
+    assert!(
+        after_stop < after_enabled,
+        "stop releases the module scheduler ({after_enabled} -> {after_stop})"
+    );
+    let statuses = manager.statuses().await;
+    let importer = statuses
+        .iter()
+        .find(|s| s.descriptor.id == "importer")
+        .expect("importer status");
+    assert!(
+        importer
+            .diagnostics
+            .iter()
+            .any(|(k, v)| k == "importer.diag.scheduler" && v == "stopped"),
+        "module reports no scheduler after stop: {:?}",
+        importer.diagnostics
+    );
+}
+
+// ----- review regression tests -----
+
+fn topic_message(id: i64, topic_id: i64, text: &str) -> SourceMessage {
+    let mut m = message(id, text);
+    m.topic_id = Some(topic_id);
+    m
+}
+
+async fn set_topic(db: &TestDb, source_id: i64, topic_id: i64) {
+    let mut conn = db.conn().await;
+    sqlx::query("UPDATE import_sources SET topic_id = ?1 WHERE id = ?2")
+        .bind(topic_id)
+        .bind(source_id)
+        .execute(&mut *conn)
+        .await
+        .expect("set topic");
+}
+
+/// C1: a sparse topic filter must not look like end-of-history. Matching
+/// batches shorter than the fetch limit are normal; only `has_more` decides
+/// exhaustion, and the scan must continue across raw caps until the end.
+#[tokio::test]
+async fn sparse_topic_filter_scans_until_history_exhausted() {
+    let mut messages = Vec::new();
+    for id in 1..=12 {
+        let topic = if matches!(id, 2 | 5 | 11) { 7 } else { 8 };
+        messages.push(topic_message(
+            id,
+            topic,
+            if topic == 7 { TEMPLATE_POST } else { "noise" },
+        ));
+    }
+    let fx = Fixture::new(messages).await;
+    set_topic(&fx.db, fx.source_id, 7).await;
+    fx.source.set_raw_cap(3);
+
+    let summary = fx
+        .pipeline()
+        .with_fetch_batch(2)
+        .run_source(fx.source_id, RunTrigger::Manual, &CancellationToken::new())
+        .await;
+    assert_eq!(summary.status, RunStatus::Ok);
+    assert_eq!(
+        summary.counters.imported, 3,
+        "all matching messages imported despite short matching batches"
+    );
+    assert_eq!(fx.material_count().await, 3);
+    assert!(
+        fx.source.fetch_calls.load(Ordering::SeqCst) >= 4,
+        "scan continued across raw caps: {} fetches",
+        fx.source.fetch_calls.load(Ordering::SeqCst)
+    );
+    // The high-water mark advanced past ALL scanned raw messages, so the
+    // next run does not re-scan this dormant topic's history.
+    assert_eq!(fx.source_row().await.last_message_id, 12);
+}
+
+/// C1: an album straddling the raw-scan boundary must stay buffered until it
+/// is complete; a short matching batch must never flush it early (which would
+/// split the album into two materials or skip its caption-less members).
+#[tokio::test]
+async fn album_straddling_raw_scan_boundary_is_not_flushed_early() {
+    let mut caption = album_message(2, 55, TEMPLATE_POST, None);
+    caption.topic_id = Some(7);
+    let mut member = album_message(4, 55, "", Some("a.bin"));
+    member.topic_id = Some(7);
+    let messages = vec![
+        topic_message(1, 8, "noise"),
+        caption,
+        topic_message(3, 8, "noise"),
+        member,
+        topic_message(5, 7, TEMPLATE_POST),
+    ];
+    let fx = Fixture::new(messages).await;
+    set_topic(&fx.db, fx.source_id, 7).await;
+    fx.source.set_raw_cap(2);
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((4, 0), b"aaaa".to_vec());
+
+    let summary = fx.run().await;
+    assert_eq!(summary.status, RunStatus::Ok);
+    assert_eq!(
+        summary.counters.imported, 2,
+        "one album material + one single material"
+    );
+    assert_eq!(fx.material_count().await, 2);
+    assert_eq!(
+        fx.uploader.calls.load(Ordering::SeqCst),
+        1,
+        "album file uploaded exactly once"
+    );
+    assert_eq!(fx.item(4).await.error, "album_merged");
+    assert_eq!(fx.item(2).await.status(), ItemStatus::Imported);
+}
+
+/// C2/C3: a stopping run keeps its registry entry until the task has fully
+/// terminated; a concurrent start of the same source is rejected during the
+/// unwind and accepted only after stop returns.
+#[tokio::test]
+async fn stop_keeps_registry_entry_until_task_terminates() {
+    let fx = Fixture::new(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    )])
+    .await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    *fx.source.block_download.lock().unwrap() = Some(notify.clone());
+    // Stuck download that ignores cancellation until released: makes the
+    // stopping window deterministic instead of a race.
+    fx.source
+        .ignore_cancel_download
+        .store(true, Ordering::SeqCst);
+
+    let controller = RunController::new(Arc::new(fx.pipeline()), Arc::new(RunRegistry::new(2)));
+    controller
+        .start_run(fx.source_id, RunTrigger::Manual)
+        .expect("first run");
+    // Wait until the run is actually blocked inside the download (fetch
+    // alone does not guarantee the download was reached).
+    for _ in 0..100 {
+        if fx.source.download_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        fx.source.download_calls.load(Ordering::SeqCst) > 0,
+        "run reached the blocking download"
+    );
+
+    let controller2 = controller.clone();
+    let source_id = fx.source_id;
+    let stop = tokio::spawn(async move { controller2.stop_run(source_id).await });
+    // Let stop mark the entry stopping and cancel the token.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let during = controller.start_run(fx.source_id, RunTrigger::Manual);
+    assert!(
+        during.is_err(),
+        "start during the stopping unwind must be rejected"
+    );
+    assert!(controller.registry().is_running(fx.source_id));
+
+    // Release the stuck download; the run hits its cancel checkpoint and
+    // exits, then stop returns.
+    notify.notify_one();
+    assert!(stop.await.expect("stop task"), "run was active");
+    assert!(!controller.registry().is_running(fx.source_id));
+
+    let after = controller.start_run(fx.source_id, RunTrigger::Manual);
+    assert!(after.is_ok(), "start accepted after stop returned");
+    controller.stop_all().await;
+}
+
+/// C4: a panicking run task must not wedge the source: the panic is isolated,
+/// the registry entry is removed and the stale run row is marked failed.
+#[tokio::test]
+async fn panicking_run_task_unregisters_and_marks_run_failed() {
+    let fx = Fixture::new(vec![message(1, TEMPLATE_POST)]).await;
+    fx.source.panic_on_fetch.store(true, Ordering::SeqCst);
+
+    let controller = RunController::new(Arc::new(fx.pipeline()), Arc::new(RunRegistry::new(2)));
+    controller
+        .start_run(fx.source_id, RunTrigger::Manual)
+        .expect("run starts");
+
+    // Wait for the task to die and clean up.
+    let mut unregistered = false;
+    for _ in 0..100 {
+        if !controller.registry().is_running(fx.source_id) {
+            unregistered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(unregistered, "panicking task must unregister itself");
+
+    // The stale run row is marked failed with the panic reason.
+    let mut conn = fx.db.conn().await;
+    let runs = RunRepo::list_recent(&mut conn, Some(fx.source_id), 5, 0)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "failed");
+    assert!(
+        runs[0].error.contains("panicked"),
+        "panic reason recorded: {}",
+        runs[0].error
+    );
+    drop(conn);
+
+    // The source is usable again (no permanent wedge).
+    fx.source.panic_on_fetch.store(false, Ordering::SeqCst);
+    let again = controller.start_run(fx.source_id, RunTrigger::Manual);
+    assert!(again.is_ok(), "source can run again after a panic");
+    controller.stop_all().await;
+}
+
+/// C5: when a run fails AFTER an attachment was uploaded but BEFORE the group
+/// commit, the file record (with the bot file reference) persists eagerly and
+/// the retry reuses it instead of uploading a duplicate into the storage chat.
+#[tokio::test]
+async fn retry_reuses_uploaded_file_references() {
+    let fx = Fixture::new(vec![with_file(
+        1,
+        "unstructured description without template fields",
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    )])
+    .await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"aaaa".to_vec());
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+    // First run: AI answers with invalid JSON -> the group fails AFTER the
+    // upload (attachments are processed before parsing).
+    *fx.ai.response.lock().unwrap() = Some(Err(AiError::InvalidResponse("not json".to_string())));
+
+    let first = fx.run().await;
+    assert_eq!(first.counters.failed, 1);
+    assert_eq!(fx.uploader.calls.load(Ordering::SeqCst), 1, "uploaded once");
+    assert_eq!(fx.item(1).await.status(), ItemStatus::Failed);
+
+    // The eager file record kept the bot file reference.
+    let item_id = fx.item(1).await.id;
+    let mut conn = fx.db.conn().await;
+    let files = ItemRepo::list_files(&mut conn, item_id)
+        .await
+        .expect("files");
+    assert_eq!(files.len(), 1);
+    assert!(
+        files[0].file_id.is_some(),
+        "file reference persisted eagerly"
+    );
+    drop(conn);
+
+    // Retry with a working AI: the upload must be REUSED, not repeated.
+    *fx.ai.response.lock().unwrap() = Some(ok_ai_response(ai_meta_json()));
+    let second = fx.run().await;
+    assert_eq!(second.status, RunStatus::Ok);
+    assert_eq!(second.counters.imported, 1);
+    assert_eq!(
+        fx.uploader.calls.load(Ordering::SeqCst),
+        1,
+        "retry reused the uploaded reference instead of re-uploading"
+    );
+    assert_eq!(fx.item(1).await.status(), ItemStatus::Imported);
+    assert_eq!(fx.material_count().await, 1);
+}
+
+/// F3: two concurrent stops must not reopen the source while the task is
+/// still alive — the second stop waits for the handle holder instead of
+/// removing the registry entry itself.
+#[tokio::test]
+async fn concurrent_stops_never_reopen_source_while_task_lives() {
+    let fx = Fixture::new(vec![with_file(
+        1,
+        TEMPLATE_POST,
+        "a.bin",
+        "application/octet-stream",
+        "document",
+    )])
+    .await;
+    fx.source
+        .downloads
+        .lock()
+        .unwrap()
+        .insert((1, 0), b"data".to_vec());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    *fx.source.block_download.lock().unwrap() = Some(notify.clone());
+    fx.source
+        .ignore_cancel_download
+        .store(true, Ordering::SeqCst);
+
+    let controller = RunController::new(Arc::new(fx.pipeline()), Arc::new(RunRegistry::new(2)));
+    controller
+        .start_run(fx.source_id, RunTrigger::Manual)
+        .expect("first run");
+    for _ in 0..100 {
+        if fx.source.download_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(fx.source.download_calls.load(Ordering::SeqCst) > 0);
+
+    let c1 = controller.clone();
+    let c2 = controller.clone();
+    let sid = fx.source_id;
+    let s1 = tokio::spawn(async move { c1.stop_run(sid).await });
+    let s2 = tokio::spawn(async move { c2.stop_run(sid).await });
+    // Both stops are now in flight; one holds the handle, the other waits.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let during = controller.start_run(fx.source_id, RunTrigger::Manual);
+    assert!(
+        during.is_err(),
+        "source must stay closed while any stop is in flight"
+    );
+
+    notify.notify_one();
+    let r1 = s1.await.expect("stop 1");
+    let r2 = s2.await.expect("stop 2");
+    assert!(r1 || r2, "at least one stop saw the active run");
+    assert!(!controller.registry().is_running(fx.source_id));
+
+    let after = controller.start_run(fx.source_id, RunTrigger::Manual);
+    assert!(after.is_ok(), "start accepted after both stops returned");
+    controller.stop_all().await;
+}

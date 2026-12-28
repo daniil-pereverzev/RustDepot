@@ -64,16 +64,31 @@ pub async fn run(config: Config, pool: sqlx::SqlitePool) -> Result<()> {
 
     let bot = Bot::new(app.config.bot_token.clone());
     emoji::initialize(&app, &bot).await?;
+
+    // Start optional modules whose persisted flag is enabled. Failures are
+    // isolated inside the manager and never prevent the bot from starting.
+    let module_ctx = crate::modules::ModuleContext {
+        pool: app.pool.clone(),
+        config: app.config.clone(),
+        bot: bot.clone(),
+    };
+    app.modules.start_all(&module_ctx).await;
+
     let router = build_router();
 
     tracing::info!("starting long polling");
-    Dispatcher::builder()
+    let result = Dispatcher::builder()
         .main_router(router.configure_default())
         .bot(bot)
-        .extension(app)
+        .extension(app.clone())
         .build()
         .run_polling()
         .await
-        .map_err(|e| crate::error::AppError::Internal(format!("polling failed: {e}")))?;
+        .map_err(|e| crate::error::AppError::Internal(format!("polling failed: {e}")));
+
+    // Polling ended (signal or error): release every module's runtime
+    // resources before exiting. Persisted flags are preserved for next boot.
+    app.modules.stop_all().await;
+    result?;
     Ok(())
 }

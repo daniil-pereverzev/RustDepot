@@ -25,6 +25,7 @@ service is allowed.
 | Language | Rust, edition 2024, rust-version 1.94 | stable toolchain |
 | Async runtime | Tokio (multi-thread) | |
 | Telegram framework | `telers` `=1.0.0-beta.13` (pinned), features `rustls-tls`, `serde`, `signal`; `telers-types`/`telers-methods` 10.5.1 | verified in source/tests for `icon_custom_emoji_id`, button `style`, `getStickerSet`, long polling, typed callback data, and Rich Messages (`SendRichMessage`, block photos/buttons/footer, `EditMessageText::rich_message`). Rich blocks require Bot API 10.2 and rich buttons 10.3; real-client behavior remains a manual live check. Beta status is a known risk: versions are pinned exactly and `Cargo.lock` is committed. |
+| MTProto client (optional, feature `importer-telegram`) | `grammers-client`/`grammers-session` 0.12 (layer 233), `rpassword` 7 | dedicated user account for the Importer only; the main bot never uses MTProto. Session file in `DATA_DIR`, gitignored, never logged. Authorization via the terminal-only `import-auth` CLI (2FA supported, password never stored). |
 | Database | SQLite via `sqlx` 0.9 (`sqlite` feature = bundled SQLite), WAL, foreign keys ON | runtime-checked queries (`sqlx::query*` + `FromRow`), NOT compile-time macros that need `DATABASE_URL`; dynamic SQL strings are wrapped in `AssertSqlSafe` only after a documented constant-fragment audit |
 | Serialization | serde / serde_json | |
 | Logging | tracing + tracing-subscriber (env-filter) | never log the bot token |
@@ -56,27 +57,58 @@ config, error, localization ← used by every layer
 
 ```
 src/
-  main.rs                 entry point: config, logging, db init, dispatcher
-  config.rs               env configuration (BOT_TOKEN, OWNER_ID, DATA_DIR, ...)
+  main.rs                 entry point: config, logging, db init, dispatcher,
+                          `import-auth` CLI subcommand (feature-gated)
+  config.rs               env configuration (BOT_TOKEN, OWNER_ID, DATA_DIR, ...,
+                          optional TELEGRAM_API_ID/HASH, MISTRAL_API_KEY;
+                          secrets redacted in Debug, empty = not configured)
   error.rs                AppError + Result alias (single error system)
   domain/                 models: user, category, material, media file, status,
-                          tag, custom emoji, dialog, audit entry, settings keys
+                          tag, custom emoji, dialog, audit entry, settings keys,
+                          importer.rs (import domain models, pure logic)
+  modules/                OPTIONAL MODULE SUBSYSTEM (see docs/modules.md)
+    mod.rs                Module contract, states, context, status snapshot
+    manager.rs            lifecycle orchestration, persisted enablement
+                          (settings key module.<id>.enabled, absent = disabled),
+                          panic/error isolation
+    registry.rs           static built-in registration (feature-gated)
+    importer/             first module (features importer / importer-ai /
+                          importer-telegram; see docs/importer.md)
+      mod.rs              lifecycle wiring (source connect, scheduler, runs)
+      pipeline.rs         fetch → parse → attachments → draft; dedup, restart
+                          resume, album grouping, atomic per-group commits
+      runner.rs           run registry, per-source overlap guard, global
+                          concurrency bound, cancel tokens
+      scheduler.rs        per-source manual/interval/daily schedules
+      uploader.rs         Bot-API re-upload bridge (bot-scoped file_id)
+      sources/            ImportSource trait; telegram.rs (grammers MTProto),
+                          session.rs (file-backed session, atomic writes)
+      parsers/            template.rs (deterministic), ai.rs (structured
+                          outputs + Rust-side validation), mod.rs (aliases)
+      providers/          AiProvider trait; mistral.rs (HTTP, redacted)
+      attachments.rs      SHA-256, TXT/MD extraction, ZIP inspection
+      auth_cli.rs         interactive terminal-only authorization (2FA)
   database/
     mod.rs                pool creation (WAL, busy_timeout, foreign_keys),
                           migrate!, idempotent seed
     repositories/         one file per aggregate; SQL only
   services/               business rules + transactions; one file per area,
-                          including assets.rs (bot-scoped file-id cache) and
-                          localization.rs (persistent per-locale overrides)
+                          including assets.rs (bot-scoped file-id cache),
+                          localization.rs (persistent per-locale overrides),
+                          importer.rs (importer settings, AI budget, source
+                          management; owner-gated writes)
   localization/           embedded locales, override mirror, fallback, placeholders
   bot/
-    mod.rs                router assembly and localization initialization
-    app_state.rs          shared state, runtime fallbacks, per-asset/localization locks
+    mod.rs                router assembly, localization initialization,
+                          module start_all/stop_all
+    app_state.rs          shared state, runtime fallbacks, per-asset/localization
+                          locks, Arc<ModuleManager>
     branding.rs           embedded standard banners + content/bot-scoped cache keys
     callback.rs           THE callback codec (single system, see §5)
     keyboards.rs          THE keyboard builders (single system)
     keyboards/
       localization.rs     per-locale admin keyboards, built by the same `Kb`
+      importer.rs         Modules/Importer admin keyboards (feature-gated)
     rendering.rs          THE message text builders + HTML escaping (single system)
     rendering/
       rich.rs             existing View/keyboard → Rich Message payload adapter
@@ -84,20 +116,24 @@ src/
     navigation.rs         THE edit-or-send / answer-callback / error mapping
                           helpers (single system), rich/classic transitions,
                           length checks and embedded-asset retry
-    states.rs             admin/user dialog state machine (pure logic)
+    states.rs             admin/user dialog state machine (pure logic),
+                          incl. importer dialog states
     handlers/
       user.rs             /start, catalog browsing, material card, file delivery,
                           search, latest, language selection
-      admin.rs            /admin and admin callback dispatch
+      admin.rs            /admin and admin callback dispatch, Modules list
       admin/
         localization.rs   per-locale edit/preview/toggle/reset actions
+        importer.rs       owner-only Modules/Importer screens (feature-gated)
       dialogs.rs          free-text / document input routed by dialog state
 assets/banners/           optimized PNGs embedded with `include_bytes!`
 locales/                  en.json, uk.json, ru.json (flat key → text)
-migrations/               SQLx migrations (0001_init.sql, ...)
-tests/                    integration tests (temp DBs, mock Telegram API)
+migrations/               SQLx migrations (0001_init.sql, ... 0004_importer.sql)
+tests/                    integration tests (temp DBs, mock Telegram API;
+                          importer_pipeline.rs, importer_ui.rs feature-gated)
+docs/                     architecture.md, importer.md, modules.md, guides
 deploy/pterodactyl/       egg.json + deployment docs
-.github/workflows/        ci.yml, release.yml
+.github/workflows/        ci.yml (incl. feature matrix), release.yml
 ```
 
 Do not let individual files grow without bound: if a module exceeds ~700 lines,
@@ -150,6 +186,14 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
    `dialogs` table so admin dialogs survive restarts). One state machine.
 9. **Database access**: repositories only; multi-write operations run in a
    single SQLx transaction in the service layer.
+10. **Optional modules**: one lifecycle contract in `src/modules/mod.rs`
+    (states Disabled/Starting/Idle/Running/Stopping/Failed), static
+    registration, persisted enablement (`module.<id>.enabled`, absent =
+    disabled), serialized start/stop with error/panic isolation. A disabled
+    module holds zero tasks/clients/scheduled runs; disabling releases
+    everything while settings and progress persist. Modules orchestrate
+    existing services/repositories — never duplicate catalog logic or SQL,
+    never depend on `bot::handlers`. See `docs/modules.md`.
 
 ## 6. Data rules
 

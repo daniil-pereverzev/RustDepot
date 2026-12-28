@@ -27,3 +27,7 @@ __pycache__/
 # OS
 .DS_Store
 Thumbs.db
+
+# Importer MTProto session (never commit)
+*.session
+*.session.*

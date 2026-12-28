@@ -57,13 +57,50 @@ src/
       dialogs.rs          free-text / document / photo input routed by dialog state
 assets/banners/           optimized standard PNGs embedded with `include_bytes!`
 locales/                  en.json, uk.json, ru.json (flat key → text)
-migrations/               SQLx migrations (0001_init.sql, 0002_category_banners.sql)
+migrations/               SQLx migrations (0001_init.sql … 0004_importer.sql)
+modules/                  (src/modules/) optional module subsystem, see below
 tests/                    integration tests (temp DBs, mock Telegram API)
 deploy/pterodactyl/       egg.json + install.sh/start.sh + deployment docs
-.github/workflows/        ci.yml, release.yml
+.github/workflows/        ci.yml (incl. feature matrix), release.yml
 ```
 
-Startup sequence (`src/main.rs` + `bot::run`): load `Config` from the environment → open the pool → apply migrations (`sqlx::migrate!`) → run the idempotent seed → construct `AppState` → migrate the legacy description once and load per-locale overrides → start long polling. Logging is `tracing` with an env filter (`RUST_LOG`, default `info`).
+Startup sequence (`src/main.rs` + `bot::run`): load `Config` from the environment → open the pool → apply migrations (`sqlx::migrate!`) → run the idempotent seed → construct `AppState` → migrate the legacy description once and load per-locale overrides → start enabled modules → start long polling. Logging is `tracing` with an env filter (`RUST_LOG`, default `info`).
+
+## Optional modules (`src/modules/`)
+
+Optional features plug into a uniform lifecycle contract (`Module` in
+`src/modules/mod.rs`): static registration in `registry.rs`, persisted
+desired state (`module.<id>.enabled`, absent = disabled), serialized
+start/stop with panic/error isolation in `manager.rs`, and
+`start_all`/`stop_all` from `bot::run`. A disabled module holds no tasks,
+no clients and no scheduled runs (asserted by tests via Tokio task
+metrics). States: `Disabled / Starting / Idle / Running / Stopping /
+Failed`.
+
+```
+src/modules/
+  mod.rs            Module contract, states, context, status snapshot
+  manager.rs        lifecycle orchestration, persisted enablement, isolation
+  registry.rs       static built-in registration (feature-gated)
+  importer/         the first module (feature `importer`, see docs/importer.md)
+    mod.rs          lifecycle wiring: source connect, scheduler, run controller
+    pipeline.rs     fetch → parse → attachments → draft; dedup, resume, albums
+    runner.rs       run registry, overlap guard, concurrency bound, cancellation
+    scheduler.rs    per-source manual/interval/daily schedules
+    uploader.rs     Bot-API re-upload bridge (bot-scoped file_id values)
+    sources/        ImportSource trait; telegram.rs (grammers MTProto),
+                    session.rs (file-backed session storage)
+    parsers/        template.rs (deterministic), ai.rs (structured outputs)
+    providers/      AiProvider trait; mistral.rs (HTTP, redacted secrets)
+    attachments.rs  SHA-256, TXT/MD extraction, ZIP inspection, uploader trait
+    auth_cli.rs     interactive `rustdepot import-auth` (terminal only, 2FA)
+```
+
+Modules orchestrate existing services and repositories; they never duplicate
+catalog business logic or SQL. Admin UI lives in the usual bot layers
+(`bot/handlers/admin/importer.rs`, `bot/keyboards/importer.rs`) behind
+owner-only actions. See [modules.md](modules.md) for the adding-a-module
+checklist and [importer.md](importer.md) for the Importer itself.
 
 ## Single-system rules
 

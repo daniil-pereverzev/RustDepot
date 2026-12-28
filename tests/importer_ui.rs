@@ -1,0 +1,479 @@
+//! Importer admin UI integration tests: authorization, screens, dialogs.
+//! Telegram is mocked (wiremock); no real Telegram/Mistral calls happen.
+#![cfg(feature = "importer")]
+
+mod common;
+
+use common::*;
+use rustdepot::domain::Role;
+use rustdepot::domain::importer::{ParserMode, ScheduleValue};
+
+async fn create_source(t: &TestBot, chat_id: i64) -> i64 {
+    rustdepot::services::importer::create_source(
+        &t.db.pool,
+        OWNER_ID,
+        rustdepot::database::repositories::importer::NewSource {
+            kind: "telegram",
+            chat_id,
+            chat_title: "UI Channel",
+            chat_username: Some("uichannel"),
+            topic_id: None,
+            topic_title: "",
+        },
+    )
+    .await
+    .expect("create source")
+    .id
+}
+
+async fn source_row(t: &TestBot, id: i64) -> rustdepot::domain::importer::ImportSource {
+    let mut conn = t.db.conn().await;
+    rustdepot::database::repositories::importer::SourceRepo::require(&mut conn, id)
+        .await
+        .expect("source")
+}
+
+#[tokio::test]
+async fn modules_button_visible_only_to_owner() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    insert_user(&t.db.pool, 777, Role::Admin).await;
+    let mut d = t.dispatcher();
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_menu"))
+        .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    assert!(
+        bodies.last().unwrap().contains("rd.a_mods"),
+        "owner sees the Modules button"
+    );
+
+    t.feed(&mut d, &callback_update(777, "rd.a_menu")).await;
+    let bodies = t.bodies_for("editMessageText").await;
+    assert!(
+        !bodies.last().unwrap().contains("rd.a_mods"),
+        "admins do not see the Modules button"
+    );
+}
+
+#[tokio::test]
+async fn importer_actions_are_owner_only() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    insert_user(&t.db.pool, 777, Role::Admin).await;
+    let mut d = t.dispatcher();
+
+    // Content manager: denied with the owner-only message.
+    t.feed(&mut d, &callback_update(777, "rd.a_imp")).await;
+    t.feed(&mut d, &callback_update(777, "rd.a_mods")).await;
+    let answers = t.bodies_for("answerCallbackQuery").await;
+    let owner_denials = answers
+        .iter()
+        .filter(|b| b.contains("Owner") || b.contains("owner"))
+        .count();
+    assert!(owner_denials >= 2, "owner-only denials: {answers:?}");
+
+    // Ordinary user: denied as not admin.
+    t.feed(&mut d, &callback_update(USER_ID, "rd.a_imp")).await;
+    let answers = t.bodies_for("answerCallbackQuery").await;
+    assert!(
+        answers.last().unwrap().contains("admin") || answers.last().unwrap().contains("Admin"),
+        "not-admin denial: {answers:?}"
+    );
+}
+
+#[tokio::test]
+async fn owner_modules_list_and_importer_overview() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_mods"))
+        .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(last.contains("Modules"), "modules title: {last}");
+    assert!(last.contains("Importer"), "importer row: {last}");
+    assert!(
+        last.contains("rd.a_mods.importer"),
+        "module row callback: {last}"
+    );
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_mods.importer"))
+        .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(last.contains("Importer"), "overview title: {last}");
+    assert!(
+        last.contains("rd.a_imp.on"),
+        "disabled module offers the enable button: {last}"
+    );
+}
+
+#[tokio::test]
+async fn owner_enables_and_disables_module_without_duplicates() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+
+    assert!(
+        !rustdepot::services::settings::module_enabled(&t.db.pool, "importer").await,
+        "disabled by default"
+    );
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.on"))
+        .await;
+    assert!(rustdepot::services::settings::module_enabled(&t.db.pool, "importer").await);
+    let bodies = t.bodies_for("editMessageText").await;
+    assert!(
+        bodies.last().unwrap().contains("rd.a_imp.off"),
+        "enabled module offers the disable button"
+    );
+
+    // Enabling again is a no-op, never a duplicate start.
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.on"))
+        .await;
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.on"))
+        .await;
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.off"))
+        .await;
+    assert!(!rustdepot::services::settings::module_enabled(&t.db.pool, "importer").await);
+}
+
+#[tokio::test]
+async fn owner_source_screens_and_settings() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let source_id = create_source(&t, -100777).await;
+    let mut d = t.dispatcher();
+
+    // Sources list.
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.src.0"))
+        .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(last.contains("UI Channel"), "source listed: {last}");
+    assert!(
+        last.contains(&format!("rd.a_imp.s.{source_id}")),
+        "card callback"
+    );
+
+    // Source card.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.s.{source_id}")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(last.contains("UI Channel"), "card title: {last}");
+    assert!(last.contains("Template"), "parser mode shown: {last}");
+
+    // Parser mode change.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.mode.{source_id}.auto")),
+    )
+    .await;
+    assert_eq!(
+        source_row(&t, source_id).await.parser_mode(),
+        ParserMode::Auto
+    );
+
+    // Enabled toggle.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.etog.{source_id}")),
+    )
+    .await;
+    assert!(!source_row(&t, source_id).await.enabled, "source disabled");
+
+    // AI consent toggle.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.atog.{source_id}")),
+    )
+    .await;
+    assert!(
+        source_row(&t, source_id).await.allow_ai,
+        "ai consent granted"
+    );
+
+    // Runs / drafts / errors / stats screens render.
+    for data in [
+        format!("rd.a_imp.runs.{source_id}.0"),
+        format!("rd.a_imp.items.{source_id}.0"),
+        format!("rd.a_imp.errs.{source_id}.0"),
+        "rd.a_imp.stats".to_string(),
+    ] {
+        t.feed(&mut d, &callback_update(OWNER_ID, &data)).await;
+    }
+    let bodies = t.bodies_for("editMessageText").await;
+    assert!(bodies.len() >= 4, "all screens rendered: {}", bodies.len());
+}
+
+#[tokio::test]
+async fn owner_schedule_dialog_sets_interval_and_rejects_garbage() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let source_id = create_source(&t, -100778).await;
+    let mut d = t.dispatcher();
+
+    // Open the interval prompt.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.schedi.{source_id}")),
+    )
+    .await;
+    let record = rustdepot::services::dialogs::get(&t.db.pool, OWNER_ID)
+        .await
+        .unwrap()
+        .expect("dialog stored");
+    assert!(record.state.contains("importer_schedule_interval"));
+
+    // Garbage input: validation error, schedule unchanged, dialog kept? The
+    // handler clears only on success paths; the error surfaces as a message.
+    t.feed(&mut d, &text_update(OWNER_ID, "abc")).await;
+    assert_eq!(
+        source_row(&t, source_id).await.schedule(),
+        ScheduleValue::Manual,
+        "garbage must not change the schedule"
+    );
+
+    // Valid input sets the interval.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.schedi.{source_id}")),
+    )
+    .await;
+    t.feed(&mut d, &text_update(OWNER_ID, "600")).await;
+    assert_eq!(
+        source_row(&t, source_id).await.schedule(),
+        ScheduleValue::Interval(600)
+    );
+
+    // Back to manual via callback.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.schedmd.{source_id}")),
+    )
+    .await;
+    assert_eq!(
+        source_row(&t, source_id).await.schedule(),
+        ScheduleValue::Manual
+    );
+}
+
+#[tokio::test]
+async fn owner_ai_screen_and_toggle() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.ai"))
+        .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(last.contains("Mistral"), "ai screen: {last}");
+    assert!(last.contains("rd.a_imp.aitog"), "toggle button: {last}");
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.aitog"))
+        .await;
+    let settings = rustdepot::services::importer::ImporterSettings::load(&t.db.pool)
+        .await
+        .unwrap();
+    assert!(settings.ai_enabled, "ai enabled after toggle");
+}
+
+#[tokio::test]
+async fn chat_picker_without_telegram_shows_notice() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+
+    // Module enabled but no TELEGRAM_API_ID/HASH in the test config.
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.on"))
+        .await;
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.new.0"))
+        .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        last.contains("not connected") || last.contains("Not connected"),
+        "notice shown: {last}"
+    );
+}
+
+#[tokio::test]
+async fn importer_dialog_input_denied_for_non_owner_and_cleared() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    insert_user(&t.db.pool, 777, Role::Admin).await;
+
+    // Plant a persisted importer dialog for the admin (simulates a dialog
+    // opened before a role change or a forged state).
+    rustdepot::services::dialogs::set_data(
+        &t.db.pool,
+        777,
+        &rustdepot::bot::states::DialogState::ImporterScheduleInterval.as_str(),
+        &rustdepot::bot::states::ImporterSourceData { source_id: 1 },
+    )
+    .await
+    .unwrap();
+
+    let mut d = t.dispatcher();
+    t.feed(&mut d, &text_update(777, "600")).await;
+
+    // Denied with the owner-only message and the dialog is cleared.
+    let bodies = t.bodies_for("sendMessage").await;
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("Owner") || b.contains("owner")),
+        "owner-only denial message: {bodies:?}"
+    );
+    let record = rustdepot::services::dialogs::get(&t.db.pool, 777)
+        .await
+        .unwrap();
+    assert!(record.is_none(), "denied dialog must be cleared");
+}
+
+#[tokio::test]
+async fn owner_delete_source_flow() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let source_id = create_source(&t, -100779).await;
+    let mut d = t.dispatcher();
+
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.del.{source_id}")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        last.contains(&format!("rd.a_imp.dely.{source_id}")),
+        "confirm button: {last}"
+    );
+
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.dely.{source_id}")),
+    )
+    .await;
+    let mut conn = t.db.conn().await;
+    let gone = rustdepot::database::repositories::importer::SourceRepo::get(&mut conn, source_id)
+        .await
+        .unwrap();
+    assert!(gone.is_none(), "source deleted");
+}
+
+#[tokio::test]
+async fn dynamic_content_is_html_escaped_in_admin_screens() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    // A hostile chat title (Telegram user content) must not inject HTML
+    // into the owner's admin screens.
+    let source_id = rustdepot::services::importer::create_source(
+        &t.db.pool,
+        OWNER_ID,
+        rustdepot::database::repositories::importer::NewSource {
+            kind: "telegram",
+            chat_id: -100888,
+            chat_title: "<b>evil</b>&\"title\"",
+            chat_username: None,
+            topic_id: None,
+            topic_title: "",
+        },
+    )
+    .await
+    .expect("create source")
+    .id;
+    let mut d = t.dispatcher();
+
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.s.{source_id}")),
+    )
+    .await;
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.del.{source_id}")),
+    )
+    .await;
+
+    let bodies = t.bodies_for("editMessageText").await;
+    let rendered = bodies.last().unwrap();
+    assert!(
+        !rendered.contains("<b>evil</b>"),
+        "raw HTML from a chat title must not reach the message: {rendered}"
+    );
+    assert!(
+        rendered.contains("&lt;b&gt;evil&lt;/b&gt;"),
+        "escaped title expected: {rendered}"
+    );
+}
+
+/// F2: the retry button must pack within the callback codec limits
+/// (op + 2 args) and the dispatch must reset the item end to end.
+#[tokio::test]
+async fn owner_retry_button_resets_failed_item() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+    let source_id = create_source(&t, -100950).await;
+
+    // A failed item with an exhausted attempt budget.
+    let item_id = {
+        let mut conn = t.db.conn().await;
+        let (item, _) =
+            rustdepot::database::repositories::importer::ItemRepo::get_or_create_pending(
+                &mut conn, source_id, 77, 0, "sha",
+            )
+            .await
+            .expect("item");
+        for _ in 0..3 {
+            rustdepot::database::repositories::importer::ItemRepo::set_failed(
+                &mut conn, item.id, "boom", "sha",
+            )
+            .await
+            .expect("fail");
+        }
+        item.id
+    };
+
+    // The errors screen shows a PACKED retry button (not rd.noop).
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.errs.{source_id}.0")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        last.contains(&format!("rd.a_imp.retry.{item_id}.{source_id}")),
+        "retry button packed within codec limits: {last}"
+    );
+    // The retry callback itself must parse within the codec limits (op+2
+    // args); a noop fallback would make the button dead.
+    let parsed = rustdepot::bot::callback::parse(&format!("rd.a_imp.retry.{item_id}.{source_id}"))
+        .expect("retry callback parses");
+    assert_eq!(parsed.arg_str(0), Some("retry"));
+    assert_eq!(parsed.arg_i64(1), Some(item_id));
+    assert_eq!(parsed.arg_i64(2), Some(source_id));
+
+    // Tapping it resets the item to pending with a fresh attempt budget.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.retry.{item_id}.{source_id}")),
+    )
+    .await;
+    let mut conn = t.db.conn().await;
+    let item = rustdepot::database::repositories::importer::ItemRepo::require(&mut conn, item_id)
+        .await
+        .expect("item");
+    assert_eq!(item.status().as_str(), "pending");
+    assert_eq!(item.attempts, 0);
+}

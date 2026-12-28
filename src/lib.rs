@@ -7,4 +7,5 @@ pub mod database;
 pub mod domain;
 pub mod error;
 pub mod localization;
+pub mod modules;
 pub mod services;

@@ -45,6 +45,14 @@ Greetings and footers are configured independently for **English, Українс
 
 Rich blocks require **Telegram Bot API 10.2+** and rich buttons **10.3+**. Mock HTTP tests verify request serialization and fallback, but actual client rendering still requires a manual check with a real bot token and a supporting Telegram client; no live-client compatibility is claimed here.
 
+## Optional modules: Importer
+
+RustDepot has an optional module subsystem (`/admin` → **Modules**, owner-only). The first module, **Importer**, imports catalog **drafts** from external sources — currently Telegram channels/forums read through a dedicated MTProto user account — using a deterministic template parser or an optional Mistral AI parser. Imported materials stay unpublished until an admin reviews them; deduplication, restart resume, per-source schedules, safe ZIP/TXT/MD handling and SHA-256 tracking are built in.
+
+The Importer is **disabled by default** and costs nothing while disabled (no tasks, no clients). It needs no new mandatory environment variables; `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` and `MISTRAL_API_KEY` are optional. Telegram account authorization happens only in the terminal (`rustdepot import-auth`), never in bot chat.
+
+See the [Importer guide](docs/importer.md) and [module development guide](docs/modules.md). Minimal builds without any module: `cargo build --no-default-features`.
+
 ## Quick start
 
 Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot`. Have your own numeric Telegram user ID handy for `OWNER_ID`.
@@ -98,6 +106,9 @@ These are point-in-time measurements from a running server, not a synthetic benc
 | `DATA_DIR` | `./data` | Persistent directory for `rustdepot.db` |
 | `DEFAULT_LOCALE` | `en` | Initial language · `en`, `uk` or `ru` |
 | `RUST_LOG` | `info` | Log verbosity |
+| `TELEGRAM_API_ID` | — | Optional: MTProto app id for the Importer |
+| `TELEGRAM_API_HASH` | — | Optional: MTProto app hash (secret) |
+| `MISTRAL_API_KEY` | — | Optional: Mistral key for the Importer's AI parser |
 
 Use the [backup guide](docs/backups.md) to copy a running database safely. Telegram file references belong to the bot that received them. Restoring the catalog under a different bot won't transfer its files.
 
@@ -118,6 +129,8 @@ Use the [backup guide](docs/backups.md) to copy a running database safely. Teleg
 
 <p align="center">
   <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/importer.md">Importer</a> ·
+  <a href="docs/modules.md">Modules</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="SECURITY.md">Security</a>
   <br>
