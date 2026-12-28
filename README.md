@@ -80,7 +80,15 @@ Import the Egg, create a server and set `BOT_TOKEN` and `OWNER_ID`. The installe
 With `AUTO_UPDATE=1` and `APP_VERSION=latest`, the startup script checks for updates **when you restart the server**. Set `APP_VERSION` to a release tag to pin a version.
 
 > [!NOTE]
-> The Pterodactyl Egg has been verified on a live **x86_64** server with **RustDepot v0.3.7** and `ghcr.io/pterodactyl/yolks:debian` (installation and startup, GLIBC 2.28 compatibility, SQLite initialization, Telegram long polling, clean `SIGTERM` shutdown and restart, ~4.13 MiB RAM at idle). Automated release CI checks GLIBC `<= 2.28` and smoke-tests both `x86_64` and `ARM64` binaries in the same Yolks image; live **ARM64** panel deployment remains unverified. See [verification status](deploy/pterodactyl/README.md#verification-status) for details.
+> The Pterodactyl Egg has been verified on a live **x86_64** server with **RustDepot v0.3.7** and `ghcr.io/pterodactyl/yolks:debian` (installation and startup, GLIBC 2.28 compatibility, SQLite initialization, Telegram long polling, clean `SIGTERM` shutdown and restart). Automated release CI checks GLIBC `<= 2.28` and smoke-tests both `x86_64` and `ARM64` binaries in the same Yolks image; live **ARM64** panel deployment remains unverified. See [real-world deployment](deploy/pterodactyl/README.md#real-world-deployment) and [verification status](deploy/pterodactyl/README.md#verification-status) for details.
+
+### Real-world deployment
+
+Observed on a live **RustDepot v0.3.7** instance (`x86_64`, Pterodactyl 1.x / Docker, `ghcr.io/pterodactyl/yolks:debian`, host CPU: AMD Ryzen 9 7950X):
+
+- **Idle RAM:** ~4.13 MiB · **Idle CPU:** 0.00% (observed) · **Disk:** ~29.12 MiB · **Status:** successfully tested
+
+These are point-in-time measurements from a running server, not a synthetic benchmark or guaranteed system requirements. The Ryzen 9 7950X is only the test host CPU, not a requirement.
 
 <details>
 <summary><strong>Configuration and backups</strong></summary>

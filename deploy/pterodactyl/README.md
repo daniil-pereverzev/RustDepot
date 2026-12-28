@@ -255,6 +255,23 @@ Create the backup destination first and protect it with appropriate permissions.
 3. If restoring a file-level copy, restore the database and its WAL/SHM sidecar files as a consistent set. An online `.backup` produces a consistent database file on its own.
 4. Start the bot and verify the restored catalog before resuming normal use.
 
+## Real-world deployment
+
+Measurements recorded on a live server running **RustDepot `v0.3.7`**:
+
+| Metric | Value |
+| --- | --- |
+| CPU | AMD Ryzen 9 7950X |
+| Architecture | `x86_64` |
+| Environment | Pterodactyl 1.x / Docker |
+| Runtime | `ghcr.io/pterodactyl/yolks:debian` |
+| Idle RAM usage | ~4.13 MiB |
+| Idle CPU usage | 0.00% (observed) |
+| Disk usage | ~29.12 MiB |
+| Deployment status | Successfully tested |
+
+These are real-world measurements from a running server, **not** a synthetic benchmark or guaranteed system requirements. Actual resource usage depends on catalog size, active traffic, and SQLite state; the AMD Ryzen 9 7950X is simply the host CPU used for this test and is **not** required to run the bot.
+
 ## Verification status
 
 ### Live Pterodactyl deployment (`x86_64`)
