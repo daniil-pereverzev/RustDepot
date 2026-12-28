@@ -16,6 +16,7 @@ use crate::error::Result;
 use crate::modules::{Module, ModuleContext, ModuleDescriptor, ModuleFuture, ModuleState};
 
 pub mod parsers;
+pub mod providers;
 
 /// The Importer module. Cloneable handle: the manager, the admin handlers and
 /// the services layer all share one instance.

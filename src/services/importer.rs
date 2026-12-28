@@ -1,0 +1,298 @@
+//! Importer services: business rules for module settings, AI budget
+//! accounting and (later stages) source management. No Telegram types, no
+//! HTML. SQL stays in `database::repositories::importer` / `settings`.
+//!
+//! Authorization (AGENTS.md §5.5): functions that manage the user session or
+//! external providers require the owner role, checked here in the service
+//! layer in addition to the handler-level checks.
+
+use sqlx::SqlitePool;
+
+use crate::database::repositories::importer::UsageRepo;
+use crate::database::repositories::settings::SettingsRepo;
+use crate::domain::importer::{AiUsage, day_key};
+use crate::domain::now_unix;
+use crate::domain::settings::keys;
+use crate::error::{AppError, Result};
+
+/// Defaults mirrored from `domain::settings::defaults()` for robust reads.
+pub const DEFAULT_AI_MODEL: &str = "mistral-small-latest";
+pub const DEFAULT_AI_DAILY_BUDGET_CENTS: i64 = 100;
+pub const DEFAULT_AI_MAX_REQUESTS_PER_DAY: i64 = 200;
+pub const DEFAULT_MAX_FILE_BYTES: i64 = 20 * 1024 * 1024;
+pub const DEFAULT_PRICE_INPUT_CENTS_PER_MTOK: i64 = 10;
+pub const DEFAULT_PRICE_OUTPUT_CENTS_PER_MTOK: i64 = 30;
+
+/// Hard bounds for admin-provided values.
+pub const MAX_AI_BUDGET_CENTS: i64 = 1_000_000; // $10 000/day absolute ceiling
+pub const MAX_AI_REQUESTS_PER_DAY: i64 = 10_000;
+pub const MIN_MAX_FILE_BYTES: i64 = 1024;
+pub const MAX_MAX_FILE_BYTES: i64 = 50 * 1024 * 1024; // Bot API upload limit
+
+/// Effective importer settings, loaded from the `settings` table.
+#[derive(Debug, Clone)]
+pub struct ImporterSettings {
+    pub ai_enabled: bool,
+    pub ai_model: String,
+    pub ai_daily_budget_cents: i64,
+    pub ai_max_requests_per_day: i64,
+    /// Raw JSON of custom template aliases (empty = built-in defaults).
+    pub template_aliases_json: String,
+    /// Chat id for file re-uploads; None = the owner's private chat.
+    pub storage_chat_id: Option<i64>,
+    pub max_file_bytes: i64,
+    pub price_input_cents_per_mtok: i64,
+    pub price_output_cents_per_mtok: i64,
+}
+
+impl ImporterSettings {
+    pub async fn load(pool: &SqlitePool) -> Result<Self> {
+        let mut conn = pool.acquire().await?;
+        let all = SettingsRepo::all(&mut conn).await?;
+        let get = |key: &str| all.get(key).cloned();
+        let flag = |key: &str| get(key).as_deref() == Some("1");
+        let num = |key: &str, default: i64| {
+            get(key)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(default)
+        };
+        let storage_chat_id = get(keys::IMPORTER_STORAGE_CHAT_ID)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|id| *id != 0);
+        Ok(Self {
+            ai_enabled: flag(keys::IMPORTER_AI_ENABLED),
+            ai_model: get(keys::IMPORTER_AI_MODEL)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_AI_MODEL.to_string()),
+            ai_daily_budget_cents: num(
+                keys::IMPORTER_AI_DAILY_BUDGET_CENTS,
+                DEFAULT_AI_DAILY_BUDGET_CENTS,
+            )
+            .clamp(0, MAX_AI_BUDGET_CENTS),
+            ai_max_requests_per_day: num(
+                keys::IMPORTER_AI_MAX_REQUESTS_PER_DAY,
+                DEFAULT_AI_MAX_REQUESTS_PER_DAY,
+            )
+            .clamp(0, MAX_AI_REQUESTS_PER_DAY),
+            template_aliases_json: get(keys::IMPORTER_TEMPLATE_ALIASES).unwrap_or_default(),
+            storage_chat_id,
+            max_file_bytes: num(keys::IMPORTER_MAX_FILE_BYTES, DEFAULT_MAX_FILE_BYTES)
+                .clamp(MIN_MAX_FILE_BYTES, MAX_MAX_FILE_BYTES),
+            price_input_cents_per_mtok: num(
+                keys::IMPORTER_AI_PRICE_INPUT_CENTS_PER_MTOK,
+                DEFAULT_PRICE_INPUT_CENTS_PER_MTOK,
+            )
+            .max(0),
+            price_output_cents_per_mtok: num(
+                keys::IMPORTER_AI_PRICE_OUTPUT_CENTS_PER_MTOK,
+                DEFAULT_PRICE_OUTPUT_CENTS_PER_MTOK,
+            )
+            .max(0),
+        })
+    }
+
+    /// Estimated cost in USD cents of one AI request with the given token
+    /// usage. Approximation for budget enforcement only (see docs/importer.md).
+    pub fn estimate_cost_cents(&self, prompt_tokens: i64, completion_tokens: i64) -> i64 {
+        let input = prompt_tokens.saturating_mul(self.price_input_cents_per_mtok) / 1_000_000;
+        let output = completion_tokens.saturating_mul(self.price_output_cents_per_mtok) / 1_000_000;
+        input.saturating_add(output)
+    }
+}
+
+async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    SettingsRepo::set(&mut conn, key, value).await
+}
+
+/// Enable/disable the AI parser. Owner-only (external provider management).
+pub async fn set_ai_enabled(pool: &SqlitePool, actor_id: i64, enabled: bool) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    set_setting(
+        pool,
+        keys::IMPORTER_AI_ENABLED,
+        if enabled { "1" } else { "0" },
+    )
+    .await?;
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.ai_enabled",
+        if enabled { "1" } else { "0" },
+        "ok",
+        "",
+    )
+    .await;
+    Ok(())
+}
+
+/// Set the AI model name. Owner-only. Validated: 1..=64 chars, no whitespace.
+pub async fn set_ai_model(pool: &SqlitePool, actor_id: i64, model: &str) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let trimmed = model.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 64
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(AppError::validation(
+            "model must be 1..=64 non-whitespace characters",
+        ));
+    }
+    set_setting(pool, keys::IMPORTER_AI_MODEL, trimmed).await?;
+    crate::services::audit::log_lossy(pool, actor_id, "importer.ai_model", trimmed, "ok", "").await;
+    Ok(())
+}
+
+/// Set the daily AI budget (USD cents). Owner-only.
+pub async fn set_ai_daily_budget_cents(pool: &SqlitePool, actor_id: i64, cents: i64) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    if !(0..=MAX_AI_BUDGET_CENTS).contains(&cents) {
+        return Err(AppError::validation(format!(
+            "budget must be 0..={MAX_AI_BUDGET_CENTS} cents"
+        )));
+    }
+    set_setting(
+        pool,
+        keys::IMPORTER_AI_DAILY_BUDGET_CENTS,
+        &cents.to_string(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Set the daily AI request cap. Owner-only.
+pub async fn set_ai_max_requests_per_day(
+    pool: &SqlitePool,
+    actor_id: i64,
+    requests: i64,
+) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    if !(0..=MAX_AI_REQUESTS_PER_DAY).contains(&requests) {
+        return Err(AppError::validation(format!(
+            "requests must be 0..={MAX_AI_REQUESTS_PER_DAY}"
+        )));
+    }
+    set_setting(
+        pool,
+        keys::IMPORTER_AI_MAX_REQUESTS_PER_DAY,
+        &requests.to_string(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Set the storage chat for file re-uploads. Owner-only. Empty clears it
+/// (falls back to the owner's private chat).
+pub async fn set_storage_chat_id(
+    pool: &SqlitePool,
+    actor_id: i64,
+    chat_id: Option<i64>,
+) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let value = chat_id.map(|id| id.to_string()).unwrap_or_default();
+    set_setting(pool, keys::IMPORTER_STORAGE_CHAT_ID, &value).await?;
+    Ok(())
+}
+
+/// Set the maximum attachment size. Owner-only.
+pub async fn set_max_file_bytes(pool: &SqlitePool, actor_id: i64, bytes: i64) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    if !(MIN_MAX_FILE_BYTES..=MAX_MAX_FILE_BYTES).contains(&bytes) {
+        return Err(AppError::validation(format!(
+            "max file bytes must be {MIN_MAX_FILE_BYTES}..={MAX_MAX_FILE_BYTES}"
+        )));
+    }
+    set_setting(pool, keys::IMPORTER_MAX_FILE_BYTES, &bytes.to_string()).await?;
+    Ok(())
+}
+
+/// Replace the custom template alias map. Content managers may do this
+/// (parser configuration, not an external provider). `json` is validated by
+/// `AliasMap::from_settings_json`; pass None/empty to reset to built-ins.
+pub async fn set_template_aliases(
+    pool: &SqlitePool,
+    actor_id: i64,
+    json: Option<&str>,
+) -> Result<()> {
+    crate::services::admins::require_content_manager(pool, actor_id).await?;
+    let value = json.unwrap_or("").trim();
+    // Validate before storing; the parser uses the same constructor.
+    crate::modules::importer::parsers::AliasMap::from_settings_json(Some(value))
+        .map_err(AppError::validation)?;
+    set_setting(pool, keys::IMPORTER_TEMPLATE_ALIASES, value).await?;
+    crate::services::audit::log_lossy(pool, actor_id, "importer.template_aliases", "", "ok", "")
+        .await;
+    Ok(())
+}
+
+/// Today's AI usage row (UTC day), if any.
+pub async fn ai_usage_today(pool: &SqlitePool) -> Result<Option<AiUsage>> {
+    let mut conn = pool.acquire().await?;
+    UsageRepo::get_day(&mut conn, &day_key(now_unix())).await
+}
+
+/// Budget gate checked BEFORE every AI request. Returns the machine-readable
+/// reason when the request must not be sent.
+pub async fn check_ai_budget(pool: &SqlitePool, settings: &ImporterSettings) -> Result<()> {
+    if !settings.ai_enabled {
+        return Err(AppError::forbidden("ai_disabled"));
+    }
+    let usage = ai_usage_today(pool).await?;
+    let (requests, cost_cents) = usage.map(|u| (u.requests, u.cost_cents)).unwrap_or((0, 0));
+    if requests >= settings.ai_max_requests_per_day {
+        return Err(AppError::forbidden("ai_request_cap_reached"));
+    }
+    if cost_cents >= settings.ai_daily_budget_cents {
+        return Err(AppError::forbidden("ai_budget_exhausted"));
+    }
+    Ok(())
+}
+
+/// Record one completed AI request's usage (called after the provider
+/// responds, successful or not — the request still cost tokens when the
+/// provider reports usage).
+pub async fn record_ai_usage(
+    pool: &SqlitePool,
+    settings: &ImporterSettings,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> Result<()> {
+    let cost = settings.estimate_cost_cents(prompt_tokens, completion_tokens);
+    let mut conn = pool.acquire().await?;
+    UsageRepo::add(
+        &mut conn,
+        &day_key(now_unix()),
+        1,
+        prompt_tokens,
+        completion_tokens,
+        cost,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cost_estimation_uses_configured_prices() {
+        let settings = ImporterSettings {
+            ai_enabled: true,
+            ai_model: DEFAULT_AI_MODEL.to_string(),
+            ai_daily_budget_cents: 100,
+            ai_max_requests_per_day: 200,
+            template_aliases_json: String::new(),
+            storage_chat_id: None,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            price_input_cents_per_mtok: 10,
+            price_output_cents_per_mtok: 30,
+        };
+        // 1M input tokens = 10 cents; 1M output = 30 cents.
+        assert_eq!(settings.estimate_cost_cents(1_000_000, 0), 10);
+        assert_eq!(settings.estimate_cost_cents(0, 1_000_000), 30);
+        assert_eq!(settings.estimate_cost_cents(500_000, 500_000), 5 + 15);
+        assert_eq!(settings.estimate_cost_cents(0, 0), 0);
+        // Small usages round down to whole cents (conservative estimate).
+        assert_eq!(settings.estimate_cost_cents(1000, 1000), 0);
+    }
+}

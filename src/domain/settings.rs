@@ -42,6 +42,12 @@ pub mod keys {
     pub const IMPORTER_STORAGE_CHAT_ID: &str = "importer.storage_chat_id";
     /// Maximum size of one downloaded attachment in bytes.
     pub const IMPORTER_MAX_FILE_BYTES: &str = "importer.max_file_bytes";
+    /// Estimated AI input price, USD cents per 1M tokens (cost accounting only).
+    pub const IMPORTER_AI_PRICE_INPUT_CENTS_PER_MTOK: &str =
+        "importer.ai_price_input_cents_per_mtok";
+    /// Estimated AI output price, USD cents per 1M tokens (cost accounting only).
+    pub const IMPORTER_AI_PRICE_OUTPUT_CENTS_PER_MTOK: &str =
+        "importer.ai_price_output_cents_per_mtok";
 }
 
 /// Settings key holding the persisted desired state of an optional module
@@ -98,6 +104,16 @@ pub fn defaults() -> Vec<(&'static str, String)> {
         (
             keys::IMPORTER_MAX_FILE_BYTES,
             (20 * 1024 * 1024).to_string(),
+        ),
+        // Approximate mistral-small list prices; admins can adjust them to
+        // their actual plan. Used only for budget estimates, never billed.
+        (
+            keys::IMPORTER_AI_PRICE_INPUT_CENTS_PER_MTOK,
+            "10".to_string(),
+        ),
+        (
+            keys::IMPORTER_AI_PRICE_OUTPUT_CENTS_PER_MTOK,
+            "30".to_string(),
         ),
     ]
 }

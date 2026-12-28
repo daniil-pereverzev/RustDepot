@@ -7,6 +7,8 @@ pub mod catalog;
 pub mod categories;
 pub mod dialogs;
 pub mod emoji;
+#[cfg(feature = "importer")]
+pub mod importer;
 pub mod localization;
 pub mod materials;
 pub mod settings;

@@ -8,7 +8,7 @@ use crate::error::{AppError, Result};
 /// Supported interface locales.
 pub const SUPPORTED_LOCALES: [&str; 3] = ["en", "uk", "ru"];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Telegram bot token. Secret: never logged, never included in errors.
     pub bot_token: String,
@@ -18,6 +18,35 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Instance-default locale (en/uk/ru).
     pub default_locale: String,
+    /// MTProto application id for the importer's optional user client
+    /// (TELEGRAM_API_ID). Secret-adjacent: treated as sensitive.
+    pub telegram_api_id: Option<i32>,
+    /// MTProto application hash (TELEGRAM_API_HASH). Secret.
+    pub telegram_api_hash: Option<String>,
+    /// Mistral API key for the optional AI parser (MISTRAL_API_KEY). Secret.
+    pub mistral_api_key: Option<String>,
+}
+
+impl std::fmt::Debug for Config {
+    /// Redacted debug output: secrets never appear in logs, even through
+    /// accidental `{:?}` formatting (AGENTS.md §7).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bot_token", &"<redacted>")
+            .field("owner_id", &self.owner_id)
+            .field("data_dir", &self.data_dir)
+            .field("default_locale", &self.default_locale)
+            .field("telegram_api_id", &self.telegram_api_id)
+            .field(
+                "telegram_api_hash",
+                &self.telegram_api_hash.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "mistral_api_key",
+                &self.mistral_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Config {
@@ -65,11 +94,29 @@ impl Config {
             ))
         })?;
 
+        // Optional importer secrets. Absent = the corresponding capability is
+        // unavailable; existing installations need no new variables.
+        let telegram_api_id = match std::env::var("TELEGRAM_API_ID") {
+            Ok(raw) => Some(raw.trim().parse::<i32>().map_err(|_| {
+                AppError::Config("TELEGRAM_API_ID must be a numeric app id".into())
+            })?),
+            Err(_) => None,
+        };
+        let telegram_api_hash = std::env::var("TELEGRAM_API_HASH")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let mistral_api_key = std::env::var("MISTRAL_API_KEY")
+            .ok()
+            .filter(|v| !v.is_empty());
+
         Ok(Self {
             bot_token,
             owner_id,
             data_dir,
             default_locale,
+            telegram_api_id,
+            telegram_api_hash,
+            mistral_api_key,
         })
     }
 
@@ -121,5 +168,24 @@ mod tests {
         assert_eq!(normalize_locale("ru_RU").as_deref(), Some("ru"));
         assert_eq!(normalize_locale("de"), None);
         assert_eq!(normalize_locale(""), None);
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let config = Config {
+            bot_token: "123456:super-secret-token".to_string(),
+            owner_id: 1,
+            data_dir: PathBuf::from("./data"),
+            default_locale: "en".to_string(),
+            telegram_api_id: Some(12345),
+            telegram_api_hash: Some("super-secret-hash".to_string()),
+            mistral_api_key: Some("super-secret-key".to_string()),
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("super-secret-token"));
+        assert!(!debug.contains("super-secret-hash"));
+        assert!(!debug.contains("super-secret-key"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("12345"), "non-secret api id stays visible");
     }
 }

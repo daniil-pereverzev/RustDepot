@@ -69,6 +69,9 @@ async fn migration_upgrades_existing_database_without_data_loss() {
         owner_id: OWNER_ID,
         data_dir: dir.path().to_path_buf(),
         default_locale: "en".to_string(),
+        telegram_api_id: None,
+        telegram_api_hash: None,
+        mistral_api_key: None,
     };
     rustdepot::database::seed(&pool, &config)
         .await

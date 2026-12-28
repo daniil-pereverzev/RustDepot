@@ -10,8 +10,9 @@
 //! Field-name aliases are admin-configurable through the
 //! `importer.template_aliases` setting (JSON object field → [aliases]).
 
-// The AI parser (`ai` submodule) is added with the `importer-ai` feature
-// in the AI provider stage; until then only the template parser exists.
+// The AI parser requires the `importer-ai` feature (HTTP provider).
+#[cfg(feature = "importer-ai")]
+pub mod ai;
 pub mod template;
 use std::collections::HashMap;
 
