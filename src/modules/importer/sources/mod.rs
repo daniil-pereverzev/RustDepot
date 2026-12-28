@@ -10,6 +10,11 @@
 //! - FloodWait, access loss and session revocation surface as typed errors;
 //! - downloads are bounded by `max_bytes` and honor cancellation.
 
+#[cfg(feature = "importer-telegram")]
+pub mod session;
+#[cfg(feature = "importer-telegram")]
+pub mod telegram;
+
 use std::future::Future;
 use std::pin::Pin;
 
@@ -34,6 +39,11 @@ pub struct SourceMessage {
     pub date: i64,
     pub text: String,
     pub attachments: Vec<SourceAttachment>,
+    /// Album group id when the message belongs to an album (Telegram
+    /// `grouped_id`); album members arrive as separate messages.
+    pub grouped_id: Option<i64>,
+    /// Forum topic id this message belongs to (None = no topic / general).
+    pub topic_id: Option<i64>,
 }
 
 /// A chat/channel/forum the user account can access.
@@ -97,6 +107,8 @@ pub enum SourceError {
     SessionRevoked,
     #[error("source network error: {0}")]
     Network(String),
+    #[error("download exceeds the configured size limit")]
+    TooLarge,
     #[error("source request cancelled")]
     Cancelled,
     #[error("source does not support this operation")]
@@ -117,6 +129,16 @@ pub trait ImportSource: Send + Sync {
         query: Option<&'a str>,
         cancel: &'a CancellationToken,
     ) -> SourceFuture<'a, Vec<SourceChat>>;
+
+    /// Avatar bytes of one chat (capped by the implementation).
+    /// Default: no avatar support.
+    fn chat_avatar<'a>(
+        &'a self,
+        _chat_id: i64,
+        _cancel: &'a CancellationToken,
+    ) -> SourceFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move { Ok(None) })
+    }
 
     /// Forum topics of a chat (empty for non-forum chats).
     fn list_topics<'a>(

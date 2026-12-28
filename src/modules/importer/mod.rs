@@ -16,6 +16,8 @@ use crate::error::Result;
 use crate::modules::{Module, ModuleContext, ModuleDescriptor, ModuleFuture, ModuleState};
 
 pub mod attachments;
+#[cfg(feature = "importer-telegram")]
+pub mod auth_cli;
 pub mod parsers;
 pub mod providers;
 pub mod sources;
