@@ -100,7 +100,7 @@ jobs:
           tar -xzf "dist/rustdepot-${TARGET}.tar.gz" -C smoke-extract rustdepot
           chmod 0755 smoke-extract/rustdepot
           chmod 0777 smoke-data
-          docker run --rm \
+          docker run --rm -i \
             -v "$PWD/smoke-extract/rustdepot:/app/rustdepot:ro" \
             -v "$PWD/smoke-data:/data" \
             -e BOT_TOKEN="123456:smoke-test-token" \
@@ -108,30 +108,29 @@ jobs:
             -e DATA_DIR="/data" \
             -e RUST_LOG="info" \
             --entrypoint bash \
-            ghcr.io/pterodactyl/yolks:debian \
-            -c '
-              set -euo pipefail
-              LDD_VER="$(ldd --version)"
-              printf '%s\n' "${LDD_VER%%$'\n'*}"
-              LDD_OUT="$(ldd /app/rustdepot 2>&1)"
-              echo "$LDD_OUT"
-              if grep -qE "not found|version .*GLIBC_" <<<"$LDD_OUT"; then
-                echo "ERROR: dynamic linker check failed inside Yolks container" >&2
-                exit 1
-              fi
-              set +e
-              timeout 8 /app/rustdepot > /tmp/smoke.log 2>&1
-              RC=$?
-              set -e
-              cat /tmp/smoke.log
-              if [ "$RC" -ne 124 ] && [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then
-                echo "ERROR: unexpected exit code $RC (possible linker or crash failure)" >&2
-                exit 1
-              fi
-              test -f /data/rustdepot.db
-              grep -q "database ready" /tmp/smoke.log
-              echo "Smoke test OK: binary linked, SQLite migrated, and startup reached bot runtime."
-            '
+            ghcr.io/pterodactyl/yolks:debian <<'EOF'
+          set -euo pipefail
+          LDD_VER="$(ldd --version)"
+          printf '%s\n' "${LDD_VER%%$'\n'*}"
+          LDD_OUT="$(ldd /app/rustdepot 2>&1)"
+          echo "$LDD_OUT"
+          if grep -qE "not found|version .*GLIBC_" <<<"$LDD_OUT"; then
+            echo "ERROR: dynamic linker check failed inside Yolks container" >&2
+            exit 1
+          fi
+          set +e
+          timeout 8 /app/rustdepot > /tmp/smoke.log 2>&1
+          RC=$?
+          set -e
+          cat /tmp/smoke.log
+          if [ "$RC" -ne 124 ] && [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then
+            echo "ERROR: unexpected exit code $RC (possible linker or crash failure)" >&2
+            exit 1
+          fi
+          test -f /data/rustdepot.db
+          grep -q "database ready" /tmp/smoke.log
+          echo "Smoke test OK: binary linked, SQLite migrated, and startup reached bot runtime."
+          EOF
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
         with:
