@@ -6,6 +6,7 @@ pub mod audit;
 pub mod categories;
 pub mod dialogs;
 pub mod emoji;
+pub mod importer;
 pub mod materials;
 pub mod settings;
 pub mod stats;

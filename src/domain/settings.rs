@@ -24,6 +24,24 @@ pub mod keys {
     pub const MENU_TITLE_ENABLED: &str = "menu_title_enabled";
     /// Use the bundled standard banners when no admin banner overrides them.
     pub const BRANDING_ENABLED: &str = "branding_enabled";
+
+    // ----- importer module settings (validated in services::importer) -----
+    /// Master switch for the AI parser (additionally requires MISTRAL_API_KEY
+    /// and per-source owner consent `allow_ai`).
+    pub const IMPORTER_AI_ENABLED: &str = "importer.ai_enabled";
+    /// Mistral model name used for AI parsing.
+    pub const IMPORTER_AI_MODEL: &str = "importer.ai_model";
+    /// Daily AI budget in USD cents (estimated cost, see docs/importer.md).
+    pub const IMPORTER_AI_DAILY_BUDGET_CENTS: &str = "importer.ai_daily_budget_cents";
+    /// Hard cap of AI requests per UTC day.
+    pub const IMPORTER_AI_MAX_REQUESTS_PER_DAY: &str = "importer.ai_max_requests_per_day";
+    /// JSON object overriding template field aliases; empty = built-in defaults.
+    pub const IMPORTER_TEMPLATE_ALIASES: &str = "importer.template_aliases";
+    /// Chat id the bot re-uploads imported files to in order to obtain
+    /// bot-scoped file_id values; empty = the owner's private chat.
+    pub const IMPORTER_STORAGE_CHAT_ID: &str = "importer.storage_chat_id";
+    /// Maximum size of one downloaded attachment in bytes.
+    pub const IMPORTER_MAX_FILE_BYTES: &str = "importer.max_file_bytes";
 }
 
 /// Settings key holding the persisted desired state of an optional module
@@ -70,6 +88,17 @@ pub fn defaults() -> Vec<(&'static str, String)> {
         (keys::MENU_TITLE_ENABLED, "0".to_string()),
         (keys::RICH_MENU_ENABLED, "1".to_string()),
         (keys::BRANDING_ENABLED, "1".to_string()),
+        // Importer defaults (module itself stays disabled until enabled).
+        (keys::IMPORTER_AI_ENABLED, "0".to_string()),
+        (keys::IMPORTER_AI_MODEL, "mistral-small-latest".to_string()),
+        (keys::IMPORTER_AI_DAILY_BUDGET_CENTS, "100".to_string()),
+        (keys::IMPORTER_AI_MAX_REQUESTS_PER_DAY, "200".to_string()),
+        (keys::IMPORTER_TEMPLATE_ALIASES, String::new()),
+        (keys::IMPORTER_STORAGE_CHAT_ID, String::new()),
+        (
+            keys::IMPORTER_MAX_FILE_BYTES,
+            (20 * 1024 * 1024).to_string(),
+        ),
     ]
 }
 

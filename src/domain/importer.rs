@@ -1,0 +1,669 @@
+//! Importer domain models: pure data and pure logic. No SQL, no Telegram
+//! types, no I/O. Row structs keep raw TEXT columns (forgiving reads); typed
+//! accessors map them to enums with safe defaults.
+
+use sqlx::FromRow;
+
+use crate::domain::now_unix;
+
+// ----- enums (stored as TEXT, see accessors on the row structs) -----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParserMode {
+    /// Only the deterministic template parser.
+    Template,
+    /// Only the (consented) AI parser.
+    Ai,
+    /// Template first; AI only when the template result is incomplete.
+    Auto,
+}
+
+impl ParserMode {
+    pub const ALL: [ParserMode; 3] = [ParserMode::Template, ParserMode::Ai, ParserMode::Auto];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParserMode::Template => "template",
+            ParserMode::Ai => "ai",
+            ParserMode::Auto => "auto",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "ai" => ParserMode::Ai,
+            "auto" => ParserMode::Auto,
+            _ => ParserMode::Template,
+        }
+    }
+
+    pub fn uses_ai(self) -> bool {
+        matches!(self, ParserMode::Ai | ParserMode::Auto)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleKind {
+    Manual,
+    Interval,
+    Daily,
+}
+
+impl ScheduleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScheduleKind::Manual => "manual",
+            ScheduleKind::Interval => "interval",
+            ScheduleKind::Daily => "daily",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "interval" => ScheduleKind::Interval,
+            "daily" => ScheduleKind::Daily,
+            _ => ScheduleKind::Manual,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemStatus {
+    Pending,
+    Imported,
+    Skipped,
+    Failed,
+}
+
+impl ItemStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemStatus::Pending => "pending",
+            ItemStatus::Imported => "imported",
+            ItemStatus::Skipped => "skipped",
+            ItemStatus::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "imported" => ItemStatus::Imported,
+            "skipped" => ItemStatus::Skipped,
+            "failed" => ItemStatus::Failed,
+            _ => ItemStatus::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Running,
+    Ok,
+    Failed,
+    Cancelled,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunStatus::Running => "running",
+            RunStatus::Ok => "ok",
+            RunStatus::Failed => "failed",
+            RunStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "ok" => RunStatus::Ok,
+            "failed" => RunStatus::Failed,
+            "cancelled" => RunStatus::Cancelled,
+            _ => RunStatus::Running,
+        }
+    }
+
+    pub fn is_finished(self) -> bool {
+        !matches!(self, RunStatus::Running)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunTrigger {
+    Manual,
+    Schedule,
+    Startup,
+}
+
+impl RunTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunTrigger::Manual => "manual",
+            RunTrigger::Schedule => "schedule",
+            RunTrigger::Startup => "startup",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "schedule" => RunTrigger::Schedule,
+            "startup" => RunTrigger::Startup,
+            _ => RunTrigger::Manual,
+        }
+    }
+}
+
+// ----- schedule (pure logic) -----
+
+pub const MIN_INTERVAL_SECS: u64 = 300;
+pub const MAX_INTERVAL_SECS: u64 = 31 * 86_400;
+
+/// A validated schedule value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleValue {
+    Manual,
+    /// Every `secs` seconds, measured from the previous run's finish.
+    Interval(u64),
+    /// Every day at `minutes` after 00:00 UTC.
+    Daily(u32),
+}
+
+impl ScheduleValue {
+    /// Validate a raw (kind, value) pair from the database or admin input.
+    pub fn parse(kind: ScheduleKind, raw: &str) -> Result<Self, String> {
+        match kind {
+            ScheduleKind::Manual => Ok(ScheduleValue::Manual),
+            ScheduleKind::Interval => {
+                let secs: u64 = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| "interval must be a number of seconds".to_string())?;
+                if !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&secs) {
+                    return Err(format!(
+                        "interval must be {MIN_INTERVAL_SECS}..={MAX_INTERVAL_SECS} seconds"
+                    ));
+                }
+                Ok(ScheduleValue::Interval(secs))
+            }
+            ScheduleKind::Daily => {
+                let minutes = parse_hhmm(raw)?;
+                Ok(ScheduleValue::Daily(minutes))
+            }
+        }
+    }
+
+    /// Canonical storage form of the value (empty for manual).
+    pub fn raw_value(self) -> String {
+        match self {
+            ScheduleValue::Manual => String::new(),
+            ScheduleValue::Interval(secs) => secs.to_string(),
+            ScheduleValue::Daily(minutes) => {
+                format!("{:02}:{:02}", minutes / 60, minutes % 60)
+            }
+        }
+    }
+
+    /// Next run timestamp (unix seconds UTC) after `after`, given the last
+    /// run finish (for intervals). Returns None for manual schedules.
+    pub fn next_run_after(self, after: i64, last_finished: Option<i64>) -> Option<i64> {
+        match self {
+            ScheduleValue::Manual => None,
+            ScheduleValue::Interval(secs) => {
+                let base = last_finished.unwrap_or(after);
+                Some(base + secs as i64)
+            }
+            ScheduleValue::Daily(minutes) => {
+                let day_start = after.div_euclid(86_400) * 86_400;
+                let today = day_start + minutes as i64 * 60;
+                if today > after {
+                    Some(today)
+                } else {
+                    Some(today + 86_400)
+                }
+            }
+        }
+    }
+}
+
+/// Parse `HH:MM` (UTC) into minutes after midnight. Strict: 00:00..=23:59.
+pub fn parse_hhmm(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let (h, m) = trimmed
+        .split_once(':')
+        .ok_or_else(|| "expected HH:MM".to_string())?;
+    let hours: u32 = h.parse().map_err(|_| "hour must be a number".to_string())?;
+    let minutes: u32 = m
+        .parse()
+        .map_err(|_| "minute must be a number".to_string())?;
+    if hours > 23 || minutes > 59 {
+        return Err("time must be within 00:00..=23:59".to_string());
+    }
+    Ok(hours * 60 + minutes)
+}
+
+/// UTC day key (`YYYY-MM-DD`) for a unix timestamp, used by AI usage rows.
+pub fn day_key(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Howard Hinnant's `civil_from_days`; proleptic Gregorian calendar.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ----- unified parser result -----
+
+/// The single metadata format both parsers (template and AI) produce and the
+/// single pipeline consumes. Missing values stay `None`/empty: nothing is
+/// ever invented. `providers`, `models` and `categories` are all resolved
+/// against existing catalog categories by name (case-insensitive).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ParsedMeta {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub categories: Vec<String>,
+    pub providers: Vec<String>,
+    pub models: Vec<String>,
+    /// Detected/declared language (ru/uk/en/...); informational.
+    pub language: Option<String>,
+    pub tags: Vec<String>,
+    /// Status name as declared in the source; resolved against existing
+    /// statuses by name, never created implicitly.
+    pub declared_status: Option<String>,
+    /// "Usage" field; composed into the description paragraph-wise.
+    pub usage: Option<String>,
+    pub version: Option<String>,
+}
+
+impl ParsedMeta {
+    /// All category-like names (categories + providers + models), deduped
+    /// case-insensitively, in stable order.
+    pub fn category_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in self
+            .categories
+            .iter()
+            .chain(self.providers.iter())
+            .chain(self.models.iter())
+        {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Description actually stored on the material: the description field
+    /// plus the usage field as extra paragraphs (real source content only).
+    pub fn composed_description(&self) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(description) = self.description.as_deref().map(str::trim)
+            && !description.is_empty()
+        {
+            parts.push(description);
+        }
+        if let Some(usage) = self.usage.as_deref().map(str::trim)
+            && !usage.is_empty()
+        {
+            parts.push(usage);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
+
+    /// Template success criterion for Auto mode: enough data was extracted
+    /// that no AI request is needed (title + at least one category-like name).
+    pub fn is_complete(&self) -> bool {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty())
+            && !self.category_names().is_empty()
+    }
+
+    /// Minimum viable data for creating a catalog draft: a title and a
+    /// non-empty composed description (the catalog requires both).
+    pub fn is_importable(&self) -> bool {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty())
+            && self.composed_description().is_some()
+    }
+}
+
+// ----- row structs -----
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ImportSource {
+    pub id: i64,
+    pub kind: String,
+    pub chat_id: i64,
+    pub chat_title: String,
+    pub chat_username: Option<String>,
+    pub topic_id: Option<i64>,
+    pub topic_title: String,
+    pub parser_mode: String,
+    pub schedule_kind: String,
+    pub schedule_value: String,
+    pub enabled: bool,
+    pub allow_ai: bool,
+    pub fallback_category_id: Option<i64>,
+    pub last_sync_at: Option<i64>,
+    pub last_message_id: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl ImportSource {
+    pub fn parser_mode(&self) -> ParserMode {
+        ParserMode::from_db(&self.parser_mode)
+    }
+
+    pub fn schedule_kind(&self) -> ScheduleKind {
+        ScheduleKind::from_db(&self.schedule_kind)
+    }
+
+    /// Validated schedule; invalid stored values degrade to manual (safe).
+    pub fn schedule(&self) -> ScheduleValue {
+        ScheduleValue::parse(self.schedule_kind(), &self.schedule_value)
+            .unwrap_or(ScheduleValue::Manual)
+    }
+
+    /// Human-readable source label for admin screens (not localized; names
+    /// are user content).
+    pub fn display_name(&self) -> String {
+        let chat = if self.chat_title.is_empty() {
+            self.chat_id.to_string()
+        } else {
+            self.chat_title.clone()
+        };
+        match (&self.topic_id, self.topic_title.is_empty()) {
+            (Some(_), false) => format!("{chat} / {}", self.topic_title),
+            (Some(id), true) => format!("{chat} / #{id}"),
+            (None, _) => chat,
+        }
+    }
+}
+
+/// Mutable settings of a source, written as one unit from the admin panel.
+#[derive(Debug, Clone)]
+pub struct SourceSettings {
+    pub parser_mode: ParserMode,
+    pub schedule: ScheduleValue,
+    pub enabled: bool,
+    pub allow_ai: bool,
+    pub fallback_category_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ImportItem {
+    pub id: i64,
+    pub source_id: i64,
+    pub source_message_id: i64,
+    pub message_date: i64,
+    pub content_sha256: String,
+    pub status: String,
+    pub material_id: Option<i64>,
+    pub error: String,
+    pub attempts: i64,
+    pub processed_at: Option<i64>,
+    pub created_at: i64,
+}
+
+impl ImportItem {
+    pub fn status(&self) -> ItemStatus {
+        ItemStatus::from_db(&self.status)
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ImportItemFile {
+    pub id: i64,
+    pub item_id: i64,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub sha256: String,
+    pub kind: String,
+    pub safety: String,
+    pub created_at: i64,
+}
+
+impl ImportItemFile {
+    pub fn is_rejected(&self) -> bool {
+        self.safety != "ok"
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ImportRun {
+    pub id: i64,
+    pub source_id: i64,
+    pub trigger_kind: String,
+    pub status: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub fetched: i64,
+    pub imported: i64,
+    pub skipped: i64,
+    pub failed: i64,
+    pub error: String,
+}
+
+impl ImportRun {
+    pub fn status(&self) -> RunStatus {
+        RunStatus::from_db(&self.status)
+    }
+
+    pub fn trigger(&self) -> RunTrigger {
+        RunTrigger::from_db(&self.trigger_kind)
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AiUsage {
+    pub day: String,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cost_cents: i64,
+}
+
+/// Counters of one finished run, written back to `import_runs`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunCounters {
+    pub fetched: i64,
+    pub imported: i64,
+    pub skipped: i64,
+    pub failed: i64,
+}
+
+/// Current unix time helper re-exported for importer services.
+pub fn importer_now() -> i64 {
+    now_unix()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_mode_mapping() {
+        assert_eq!(ParserMode::from_db("template"), ParserMode::Template);
+        assert_eq!(ParserMode::from_db("ai"), ParserMode::Ai);
+        assert_eq!(ParserMode::from_db("auto"), ParserMode::Auto);
+        assert_eq!(ParserMode::from_db("garbage"), ParserMode::Template);
+        assert!(!ParserMode::Template.uses_ai());
+        assert!(ParserMode::Ai.uses_ai());
+        assert!(ParserMode::Auto.uses_ai());
+    }
+
+    #[test]
+    fn schedule_interval_validation() {
+        assert_eq!(
+            ScheduleValue::parse(ScheduleKind::Interval, "3600").unwrap(),
+            ScheduleValue::Interval(3600)
+        );
+        assert!(ScheduleValue::parse(ScheduleKind::Interval, "60").is_err());
+        assert!(ScheduleValue::parse(ScheduleKind::Interval, "99999999").is_err());
+        assert!(ScheduleValue::parse(ScheduleKind::Interval, "abc").is_err());
+        assert_eq!(
+            ScheduleValue::Interval(3600).raw_value(),
+            "3600".to_string()
+        );
+    }
+
+    #[test]
+    fn schedule_daily_validation() {
+        assert_eq!(
+            ScheduleValue::parse(ScheduleKind::Daily, "09:30").unwrap(),
+            ScheduleValue::Daily(570)
+        );
+        assert_eq!(ScheduleValue::Daily(570).raw_value(), "09:30".to_string());
+        assert!(ScheduleValue::parse(ScheduleKind::Daily, "24:00").is_err());
+        assert!(ScheduleValue::parse(ScheduleKind::Daily, "9:60").is_err());
+        assert!(ScheduleValue::parse(ScheduleKind::Daily, "9am").is_err());
+        assert_eq!(parse_hhmm("00:00").unwrap(), 0);
+        assert_eq!(parse_hhmm("23:59").unwrap(), 1439);
+    }
+
+    #[test]
+    fn schedule_next_run() {
+        // Interval counts from the last finish.
+        assert_eq!(
+            ScheduleValue::Interval(600).next_run_after(1_000, Some(900)),
+            Some(1_500)
+        );
+        assert_eq!(
+            ScheduleValue::Interval(600).next_run_after(1_000, None),
+            Some(1_600)
+        );
+        // Daily: later today when still ahead, tomorrow otherwise.
+        // Daily(600) = 10:00 UTC = 36_000 seconds after day start.
+        let day = 1_700_000_000i64.div_euclid(86_400) * 86_400;
+        assert_eq!(
+            ScheduleValue::Daily(600).next_run_after(day + 60, None),
+            Some(day + 36_000)
+        );
+        assert_eq!(
+            ScheduleValue::Daily(600).next_run_after(day + 36_000, None),
+            Some(day + 86_400 + 36_000),
+            "exactly at run time means tomorrow"
+        );
+        assert_eq!(
+            ScheduleValue::Daily(600).next_run_after(day + 36_001, None),
+            Some(day + 86_400 + 36_000)
+        );
+        assert_eq!(ScheduleValue::Manual.next_run_after(1_000, None), None);
+    }
+
+    #[test]
+    fn day_key_formats_utc_days() {
+        assert_eq!(day_key(0), "1970-01-01");
+        assert_eq!(day_key(86_400), "1970-01-02");
+        assert_eq!(day_key(1_700_000_000), "2023-11-14");
+        assert_eq!(day_key(-1), "1969-12-31");
+    }
+
+    #[test]
+    fn parsed_meta_category_names_dedupes() {
+        let meta = ParsedMeta {
+            categories: vec!["ChatGPT".to_string(), "claude".to_string()],
+            providers: vec!["Claude".to_string()],
+            models: vec!["Gemini".to_string(), "  ".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            meta.category_names(),
+            vec![
+                "ChatGPT".to_string(),
+                "claude".to_string(),
+                "Gemini".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parsed_meta_composed_description() {
+        let mut meta = ParsedMeta::default();
+        assert_eq!(meta.composed_description(), None);
+        meta.description = Some("  Desc  ".to_string());
+        assert_eq!(meta.composed_description().as_deref(), Some("Desc"));
+        meta.usage = Some("Use it".to_string());
+        assert_eq!(
+            meta.composed_description().as_deref(),
+            Some("Desc\n\nUse it")
+        );
+        meta.description = None;
+        assert_eq!(meta.composed_description().as_deref(), Some("Use it"));
+    }
+
+    #[test]
+    fn parsed_meta_completeness() {
+        let mut meta = ParsedMeta::default();
+        assert!(!meta.is_complete());
+        assert!(!meta.is_importable());
+        meta.title = Some("T".to_string());
+        assert!(!meta.is_complete(), "no category names yet");
+        assert!(!meta.is_importable(), "no description yet");
+        meta.models = vec!["Claude".to_string()];
+        assert!(meta.is_complete());
+        assert!(!meta.is_importable());
+        meta.description = Some("D".to_string());
+        assert!(meta.is_importable());
+    }
+
+    #[test]
+    fn source_display_name() {
+        let mut source = ImportSource {
+            id: 1,
+            kind: "telegram".to_string(),
+            chat_id: -100123,
+            chat_title: "Channel".to_string(),
+            chat_username: None,
+            topic_id: None,
+            topic_title: String::new(),
+            parser_mode: "template".to_string(),
+            schedule_kind: "manual".to_string(),
+            schedule_value: String::new(),
+            enabled: true,
+            allow_ai: false,
+            fallback_category_id: None,
+            last_sync_at: None,
+            last_message_id: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert_eq!(source.display_name(), "Channel");
+        source.topic_id = Some(5);
+        source.topic_title = "Topic".to_string();
+        assert_eq!(source.display_name(), "Channel / Topic");
+        source.topic_title = String::new();
+        assert_eq!(source.display_name(), "Channel / #5");
+        assert_eq!(source.parser_mode(), ParserMode::Template);
+        assert_eq!(source.schedule(), ScheduleValue::Manual);
+    }
+}
