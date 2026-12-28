@@ -1100,6 +1100,10 @@ pub async fn handle_action(
             let settings = ctx.settings().await?;
             let (key, enabled) = match cb.arg_str(0) {
                 Some("rich") => (setting_keys::RICH_MENU_ENABLED, settings.rich_menu_enabled),
+                Some("title") => (
+                    setting_keys::MENU_TITLE_ENABLED,
+                    settings.menu_title_enabled,
+                ),
                 Some("branding") => (setting_keys::BRANDING_ENABLED, settings.branding_enabled),
                 _ => return Err(stale()),
             };

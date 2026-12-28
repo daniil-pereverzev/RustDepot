@@ -4,6 +4,53 @@ use crate::bot::rendering::{Renderer, escape_html, rich};
 use crate::config::SUPPORTED_LOCALES;
 use crate::services::localization as service;
 
+pub const SPONSOR_FALLBACK: &str = "⚡";
+
+#[derive(Clone)]
+pub struct Footer {
+    pub(super) lines: [FooterLine; 2],
+}
+
+#[derive(Clone)]
+pub(super) struct FooterLine {
+    pub label: String,
+    pub separator: &'static str,
+    pub name: String,
+    pub url: String,
+}
+
+impl Footer {
+    pub fn html(&self, sponsor_icon: Option<&str>) -> String {
+        let bolt = sponsor_icon.map_or_else(
+            || SPONSOR_FALLBACK.to_owned(),
+            |id| format!("<tg-emoji emoji-id=\"{id}\">{SPONSOR_FALLBACK}</tg-emoji>"),
+        );
+        let [sponsor, developer] = &self.lines;
+        format!("{bolt} {}\n{}", sponsor.html(), developer.html())
+    }
+}
+
+impl FooterLine {
+    fn html(&self) -> String {
+        let label = inline_html(&self.label, rich::validate_inline);
+        let name = inline_html(&self.name, rich::validate_inline_no_links);
+        if rich::valid_link(&self.url) {
+            let url = escape_html(&self.url);
+            format!("{label}{}<a href=\"{url}\">{name}</a>", self.separator)
+        } else {
+            format!("{label}{}{name}", self.separator)
+        }
+    }
+}
+
+fn inline_html(value: &str, validate: fn(&str) -> bool) -> String {
+    if validate(value) {
+        value.to_string()
+    } else {
+        escape_html(value)
+    }
+}
+
 impl Renderer<'_> {
     fn override_status(&self, locale: &str, keys: &[&str]) -> String {
         let customized = keys
@@ -62,69 +109,30 @@ impl Renderer<'_> {
         )
     }
 
-    fn inline_html_using(&self, value: &str, validate: fn(&str) -> bool) -> String {
-        if validate(value) {
-            value.to_string()
-        } else {
-            escape_html(value)
-        }
-    }
-
-    fn inline_html(&self, value: &str) -> String {
-        self.inline_html_using(value, rich::validate_inline)
-    }
-
-    fn link_html(&self, name: &str, url: &str, show_url: bool) -> String {
-        let name = self.inline_html_using(name, rich::validate_inline_no_links);
-        if !rich::valid_link(url) {
-            return name;
-        }
-        let url_attr = escape_html(url);
-        let mut html = format!("<a href=\"{url_attr}\">{name}</a>");
-        if show_url {
-            html.push_str(" — ");
-            html.push_str(&format!("<a href=\"{url_attr}\">{}</a>", escape_html(url)));
-        }
-        html
-    }
-
-    /// Classic fallback footer. Rich navigation ignores this HTML and builds
-    /// a real InputRichBlockFooter from the same localized values instead.
-    pub fn footer_view(&self) -> Option<String> {
+    /// Read the same localized credits once for rich and classic delivery.
+    pub fn footer_view(&self) -> Option<Footer> {
         if self.locales.text(self.locale, service::FOOTER_ENABLED) != "1" {
             return None;
         }
         let value = |key: &str| self.locales.text(self.locale, key);
-        let lines = [
-            format!(
-                "{} {}",
-                self.inline_html(&value(service::FOOTER_HOSTED_BY)),
-                self.link_html(
-                    &value(service::FOOTER_HOSTING_NAME),
-                    &value(service::FOOTER_HOSTING_URL),
-                    false,
-                )
-            ),
-            format!(
-                "{} {}",
-                self.inline_html(&value(service::FOOTER_DEVELOPED_BY)),
-                self.link_html(
-                    &value(service::FOOTER_DEVELOPER_NAME),
-                    &value(service::FOOTER_DEVELOPER_URL),
-                    true,
-                )
-            ),
-            format!(
-                "{} {}",
-                self.inline_html(&value(service::FOOTER_POWERED_BY)),
-                self.link_html(
-                    &value(service::FOOTER_PROJECT_NAME),
-                    &value(service::FOOTER_PROJECT_URL),
-                    true,
-                )
-            ),
-        ];
-        Some(lines.join("\n"))
+        Some(Footer {
+            lines: [
+                FooterLine {
+                    label: value(service::FOOTER_HOSTED_BY)
+                        .trim_start_matches("⚡ ")
+                        .into(),
+                    separator: " · ",
+                    name: value(service::FOOTER_HOSTING_NAME),
+                    url: value(service::FOOTER_HOSTING_URL),
+                },
+                FooterLine {
+                    label: value(service::FOOTER_DEVELOPED_BY),
+                    separator: " ",
+                    name: value(service::FOOTER_DEVELOPER_NAME),
+                    url: value(service::FOOTER_DEVELOPER_URL),
+                },
+            ],
+        })
     }
 }
 
@@ -146,6 +154,7 @@ mod tests {
             sections: Sections::default(),
             rich_menu_enabled: true,
             branding_enabled: true,
+            menu_title_enabled: false,
         }
     }
 
@@ -167,7 +176,7 @@ mod tests {
         assert!(!valid.contains("&amp;amp;"));
 
         locales.set_override("en", service::FOOTER_HOSTED_BY, "A &amp; B".to_string());
-        let footer = renderer.footer_view().expect("classic footer");
+        let footer = renderer.footer_view().expect("classic footer").html(None);
         assert!(footer.contains("A &amp; B"));
         assert!(!footer.contains("A &amp;amp; B"));
 
@@ -176,7 +185,7 @@ mod tests {
             service::FOOTER_HOSTING_NAME,
             "<a href=\"https://inner.example\">Foxter</a>".to_string(),
         );
-        let footer = renderer.footer_view().expect("classic footer");
+        let footer = renderer.footer_view().expect("classic footer").html(None);
         let hosting_line = footer.lines().next().expect("hosting line");
         assert_eq!(hosting_line.matches("<a href=").count(), 1);
         assert!(hosting_line.contains("&lt;a href="));

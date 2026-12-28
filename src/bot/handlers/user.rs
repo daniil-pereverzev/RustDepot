@@ -66,19 +66,28 @@ pub async fn show_main_menu(
     let r = ctx.renderer();
     let kb = ctx.kb();
     let markup = kb.main_menu(&settings, &categories, &page_info);
+    let footer = r.footer_view();
     let text = r.main_menu(&settings);
+    let text = if text.is_empty()
+        && footer.is_none()
+        && settings.banner_file_id.is_none()
+        && !settings.branding_enabled
+    {
+        r.t("menu.catalog_prompt")
+    } else {
+        text
+    };
     // Admin artwork wins; otherwise the embedded PromptDepot banner is used
     // when standard branding is enabled. Rich and classic fallbacks share the
     // same localized footer content but render it in their own format.
     let view = match &settings.banner_file_id {
-        Some(banner) => View::user_photo(banner.clone(), text, Some(markup), &ctx.locale),
+        Some(banner) => View::user_photo(banner.clone(), text, Some(markup)),
         None if settings.branding_enabled => {
-            View::user_asset(branding::main_menu_asset(), text, Some(markup), &ctx.locale)
+            View::user_asset(branding::main_menu_asset(), text, Some(markup))
         }
-        None => View::user_text(text, Some(markup), &ctx.locale),
+        None => View::user_text(text, Some(markup)),
     }
-    .with_rich_footer()
-    .with_classic_footer(r.footer_view());
+    .with_footer(footer);
     navigation::show(app, bot, chat_id, target, view)
         .await
         .map_err(tg)
@@ -137,11 +146,7 @@ pub async fn handle_action(
                 bot,
                 chat_id,
                 target,
-                View::user_text(
-                    r.language_view(),
-                    Some(kb.language(&ctx.locale)),
-                    &ctx.locale,
-                ),
+                View::user_text(r.language_view(), Some(kb.language(&ctx.locale))),
             )
             .await
             .map_err(tg)
@@ -206,15 +211,15 @@ async fn show_category(
     // admin instance banner → text only. Rich navigation changes the banner
     // inside one message; classic photo navigation keeps editMessageMedia.
     let view = if let Some(file_id) = category.banner_file_id.clone() {
-        View::user_photo(file_id, text, Some(markup), &ctx.locale)
+        View::user_photo(file_id, text, Some(markup))
     } else if settings.branding_enabled
         && let Some(asset) = branding::for_category(&category.name)
     {
-        View::user_asset(asset, text, Some(markup), &ctx.locale)
+        View::user_asset(asset, text, Some(markup))
     } else if let Some(file_id) = settings.banner_file_id.clone() {
-        View::user_photo(file_id, text, Some(markup), &ctx.locale)
+        View::user_photo(file_id, text, Some(markup))
     } else {
-        View::user_text(text, Some(markup), &ctx.locale)
+        View::user_text(text, Some(markup))
     };
     navigation::show(app, bot, chat_id, target, view)
         .await
@@ -250,7 +255,7 @@ async fn show_material_card(
         bot,
         chat_id,
         target,
-        View::user_text(text, Some(markup), &ctx.locale),
+        View::user_text(text, Some(markup)),
     )
     .await
     .map_err(tg)
@@ -271,7 +276,7 @@ async fn show_unavailable(
         bot,
         chat_id,
         Target::New,
-        View::user_text(r.material_unavailable(), Some(markup), &ctx.locale),
+        View::user_text(r.material_unavailable(), Some(markup)),
     )
     .await
     .map_err(tg)
@@ -337,7 +342,7 @@ async fn show_latest(
         bot,
         chat_id,
         target,
-        View::user_text(text, Some(markup), &ctx.locale),
+        View::user_text(text, Some(markup)),
     )
     .await
     .map_err(tg)
@@ -365,11 +370,7 @@ async fn start_search(
         bot,
         chat_id,
         target,
-        View::user_text(
-            r.t("search.prompt"),
-            Some(kb.back_only(cb("menu", &["0"]))),
-            &ctx.locale,
-        ),
+        View::user_text(r.t("search.prompt"), Some(kb.back_only(cb("menu", &["0"])))),
     )
     .await
     .map_err(tg)
@@ -397,7 +398,7 @@ pub async fn show_search_results(
         bot,
         chat_id,
         target,
-        View::user_text(text, Some(markup), &ctx.locale),
+        View::user_text(text, Some(markup)),
     )
     .await
     .map_err(tg)

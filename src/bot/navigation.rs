@@ -9,15 +9,18 @@ use telers::methods::{
     SendRichMessage,
 };
 use telers::types::{
-    InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, InputRichMessage, Message,
-    ReplyMarkup, RichBlock,
+    InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, InputRichMessage,
+    LinkPreviewOptions, Message, ReplyMarkup, RichBlock,
 };
 use telers::{Bot, Either};
 
 use crate::bot::app_state::AppState;
 use crate::bot::branding::{BrandAsset, PhotoSource};
+use crate::bot::keyboards::custom_button_label;
+use crate::bot::rendering::localization::Footer;
 use crate::bot::rendering::rich;
 use crate::services;
+use crate::services::emoji::DesignIcon;
 
 /// Where a view should be displayed.
 #[derive(Debug, Clone, Copy)]
@@ -41,10 +44,8 @@ pub struct View {
     pub markup: Option<InlineKeyboardMarkup>,
     pub photo: Option<PhotoSource>,
     pub rich_enabled: bool,
-    pub rich_footer: bool,
-    /// HTML appended only by classic send/edit fallbacks.
-    pub classic_footer: Option<String>,
-    pub locale: String,
+    footer: Option<Box<Footer>>,
+    footer_icon: Option<String>,
 }
 
 impl View {
@@ -54,9 +55,8 @@ impl View {
             markup,
             photo: None,
             rich_enabled: false,
-            rich_footer: false,
-            classic_footer: None,
-            locale: "en".to_string(),
+            footer: None,
+            footer_icon: None,
         }
     }
 
@@ -70,10 +70,9 @@ impl View {
         view
     }
 
-    pub fn user_text(text: String, markup: Option<InlineKeyboardMarkup>, locale: &str) -> Self {
+    pub fn user_text(text: String, markup: Option<InlineKeyboardMarkup>) -> Self {
         let mut view = Self::new(text, markup);
         view.rich_enabled = true;
-        view.locale = locale.to_string();
         view
     }
 
@@ -81,9 +80,8 @@ impl View {
         file_id: String,
         caption: String,
         markup: Option<InlineKeyboardMarkup>,
-        locale: &str,
     ) -> Self {
-        let mut view = Self::user_text(caption, markup, locale);
+        let mut view = Self::user_text(caption, markup);
         view.photo = Some(PhotoSource::FileId(file_id));
         view
     }
@@ -92,20 +90,14 @@ impl View {
         asset: &'static BrandAsset,
         caption: String,
         markup: Option<InlineKeyboardMarkup>,
-        locale: &str,
     ) -> Self {
-        let mut view = Self::user_text(caption, markup, locale);
+        let mut view = Self::user_text(caption, markup);
         view.photo = Some(PhotoSource::Bundled(asset));
         view
     }
 
-    pub fn with_rich_footer(mut self) -> Self {
-        self.rich_footer = true;
-        self
-    }
-
-    pub fn with_classic_footer(mut self, footer: Option<String>) -> Self {
-        self.classic_footer = footer;
+    pub fn with_footer(mut self, footer: Option<Footer>) -> Self {
+        self.footer = footer.map(Box::new);
         self
     }
 }
@@ -229,6 +221,13 @@ pub fn strip_icons(markup: InlineKeyboardMarkup) -> InlineKeyboardMarkup {
 fn apply_icon_fallback(app: &AppState, view: &mut View) {
     if !app.icons_enabled() {
         view.markup = view.markup.take().map(strip_icons);
+        view.footer_icon = None;
+    } else if view.footer.is_some() {
+        let icons = app
+            .design_icons
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        view.footer_icon = DesignIcon::Sponsor.id(&icons).map(str::to_owned);
     }
 }
 
@@ -243,7 +242,23 @@ fn markup_has_icons(markup: &Option<InlineKeyboardMarkup>) -> bool {
 }
 
 fn reply_markup(markup: &Option<InlineKeyboardMarkup>) -> Option<ReplyMarkup> {
-    markup.clone().map(ReplyMarkup::InlineKeyboardMarkup)
+    classic_markup(markup).map(ReplyMarkup::InlineKeyboardMarkup)
+}
+
+fn footer_link_preview(view: &View) -> Option<LinkPreviewOptions> {
+    view.footer
+        .as_ref()
+        .map(|_| LinkPreviewOptions::new().is_disabled(true))
+}
+
+fn classic_markup(markup: &Option<InlineKeyboardMarkup>) -> Option<InlineKeyboardMarkup> {
+    let mut markup = markup.clone()?;
+    for button in markup.inline_keyboard.iter_mut().flatten() {
+        if button.icon_custom_emoji_id.is_some() {
+            button.text = custom_button_label(&button.text).1.into();
+        }
+    }
+    Some(markup)
 }
 
 const CLASSIC_TEXT_LIMIT: usize = 4_096;
@@ -260,10 +275,13 @@ fn text_too_long(limit: usize) -> SessionErrorKind {
 /// Counting the raw HTML is conservative: tags/entities only make the parsed
 /// Telegram text shorter. UTF-16 units also count emoji conservatively.
 fn classic_text(view: &View, limit: usize) -> Result<String, SessionErrorKind> {
-    let text = match &view.classic_footer {
-        Some(footer) if !footer.trim().is_empty() => {
-            format!("{}\n\n{footer}", view.text)
-        }
+    let text = match &view.footer {
+        Some(footer) if view.text.is_empty() => footer.html(view.footer_icon.as_deref()),
+        Some(footer) => format!(
+            "{}\n\n{}",
+            view.text,
+            footer.html(view.footer_icon.as_deref())
+        ),
         _ => view.text.clone(),
     };
     if text.encode_utf16().count() > limit {
@@ -367,9 +385,9 @@ async fn build_rich_message(app: &AppState, view: &View) -> Option<InputRichMess
         &view.text,
         view.markup.as_ref(),
         view.photo.as_ref(),
-        view.rich_footer,
-        app.locales.as_ref(),
-        &view.locale,
+        view.footer
+            .as_deref()
+            .map(|footer| (footer, view.footer_icon.as_deref())),
         app.icons_enabled(),
     )
 }
@@ -397,6 +415,7 @@ async fn send_classic_new(bot: &Bot, chat_id: i64, view: &View) -> AttemptResult
                 SendMessage::new(text)
                     .chat_id(chat_id)
                     .parse_mode("HTML")
+                    .link_preview_options_option(footer_link_preview(view))
                     .reply_markup_option(reply_markup(&view.markup)),
             )
             .await
@@ -471,7 +490,8 @@ async fn try_send(
                             .message_id(message_id)
                             .text(text)
                             .parse_mode("HTML")
-                            .reply_markup_option(view.markup.clone()),
+                            .link_preview_options_option(footer_link_preview(view))
+                            .reply_markup_option(classic_markup(&view.markup)),
                     )
                     .await
                     .map_err(AttemptError::classic)?;
@@ -494,7 +514,7 @@ async fn try_send(
                             EditMessageMedia::new(media)
                                 .chat_id(chat_id)
                                 .message_id(message_id)
-                                .reply_markup_option(view.markup.clone()),
+                                .reply_markup_option(classic_markup(&view.markup)),
                         )
                         .await
                         .map_err(AttemptError::classic)?;
@@ -562,7 +582,10 @@ pub async fn show(
                 view = source_view.clone();
                 file_id_retried = true;
             }
-            Err(err) if is_emoji_error(&err.source) && markup_has_icons(&view.markup) => {
+            Err(err)
+                if is_emoji_error(&err.source)
+                    && (view.footer_icon.is_some() || markup_has_icons(&view.markup)) =>
+            {
                 // Another request may already have disabled the global flag
                 // while this request was in flight. The presence of icon ids in
                 // this payload, not that flag, determines whether a plain retry
@@ -689,8 +712,9 @@ mod tests {
         let too_many_emoji = View::text("🦀".repeat(CLASSIC_CAPTION_LIMIT / 2 + 1), None);
         assert!(classic_text(&too_many_emoji, CLASSIC_CAPTION_LIMIT).is_err());
 
-        let with_footer =
-            View::text("x".repeat(1_000), None).with_classic_footer(Some("y".repeat(30)));
+        let locales = crate::localization::Locales::load_embedded().unwrap();
+        let footer = crate::bot::rendering::Renderer::new(&locales, "en").footer_view();
+        let with_footer = View::text("x".repeat(1_000), None).with_footer(footer);
         assert!(
             classic_text(&with_footer, CLASSIC_CAPTION_LIMIT).is_err(),
             "the footer counts toward the caption limit"

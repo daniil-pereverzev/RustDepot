@@ -69,6 +69,8 @@ pub struct AppState {
     asset_upload_locks: AssetLocks,
     /// Serializes localization DB mutations with their in-memory mirror.
     pub localization_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) design_icons: Arc<std::sync::RwLock<Vec<String>>>,
+    design_icons_refresh: Arc<tokio::sync::Mutex<()>>,
     pub limiter: Arc<RateLimiter>,
 }
 
@@ -82,8 +84,21 @@ impl AppState {
             rich_messages_enabled: Arc::new(AtomicBool::new(true)),
             asset_upload_locks: Arc::new(Mutex::new(HashMap::new())),
             localization_lock: Arc::new(tokio::sync::Mutex::new(())),
+            design_icons: Default::default(),
+            design_icons_refresh: Default::default(),
             limiter: Arc::new(RateLimiter::new(40, 15)),
         }
+    }
+
+    pub async fn refresh_design_icons(&self) -> crate::error::Result<bool> {
+        let _guard = self.design_icons_refresh.lock().await;
+        let icons = crate::services::emoji::initialize_design_icons(&self.pool).await?;
+        let available = !icons.is_empty();
+        *self
+            .design_icons
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = icons;
+        Ok(available)
     }
 
     /// Load persistent per-locale overrides after the database seed/migration.

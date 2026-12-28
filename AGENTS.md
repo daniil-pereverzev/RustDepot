@@ -214,7 +214,7 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
 - Greeting/footer content and enablement are per-locale overrides, not global
   settings. Admins can edit, preview, toggle and confirm restoration of embedded
   defaults independently for EN/UK/RU. Back/navigation cancels a pending edit.
-  Only `rich_menu_enabled` and `branding_enabled` remain global toggles.
+  The main-menu title, rich menu and standard banners have global visibility toggles.
 - No user-facing string literals in handlers/keyboards; admin-entered content
   (category names, material titles) is user content, not localization.
 

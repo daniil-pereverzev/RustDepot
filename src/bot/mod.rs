@@ -10,6 +10,7 @@ pub mod rendering;
 pub mod states;
 
 mod context;
+pub mod emoji;
 
 pub use context::Ctx;
 
@@ -62,6 +63,7 @@ pub async fn run(config: Config, pool: sqlx::SqlitePool) -> Result<()> {
     app.initialize_localization().await?;
 
     let bot = Bot::new(app.config.bot_token.clone());
+    emoji::initialize(&app, &bot).await?;
     let router = build_router();
 
     tracing::info!("starting long polling");

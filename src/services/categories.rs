@@ -38,22 +38,18 @@ pub async fn create(
 ) -> Result<Category> {
     let name = validate_name(name)?;
     let description = validate_description(description)?;
-    let mut conn = pool.acquire().await?;
-    let mut tx = conn.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(parent_id) = parent_id {
         CategoryRepo::require(&mut tx, parent_id).await?;
     }
-    let max_pos = sqlx::query_scalar::<_, i64>(
-        "SELECT COALESCE(MAX(position), 0) FROM categories WHERE parent_id IS ?1",
-    )
-    .bind(parent_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let max_pos = CategoryRepo::max_sibling_position(&mut tx, parent_id).await?;
     let category = CategoryRepo::create(&mut tx, parent_id, &name, &description, max_pos + 10)
         .await
         .map_err(|e| e.map_unique("a category with this name already exists here"))?;
+    let icons = super::emoji::design_icons(&mut tx).await?;
+    super::emoji::apply_category_default(&mut tx, &icons, &category).await?;
+    let category = CategoryRepo::require(&mut tx, category.id).await?;
     tx.commit().await?;
-    drop(conn);
     crate::services::audit::log_lossy(
         pool,
         actor_id,
@@ -68,12 +64,15 @@ pub async fn create(
 
 pub async fn rename(pool: &SqlitePool, actor_id: i64, id: i64, name: &str) -> Result<()> {
     let name = validate_name(name)?;
-    let mut conn = pool.acquire().await?;
-    CategoryRepo::require(&mut conn, id).await?;
-    CategoryRepo::set_name(&mut conn, id, &name)
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    CategoryRepo::require(&mut tx, id).await?;
+    CategoryRepo::set_name(&mut tx, id, &name)
         .await
         .map_err(|e| e.map_unique("a category with this name already exists here"))?;
-    drop(conn);
+    let category = CategoryRepo::require(&mut tx, id).await?;
+    let icons = super::emoji::design_icons(&mut tx).await?;
+    super::emoji::apply_category_default(&mut tx, &icons, &category).await?;
+    tx.commit().await?;
     crate::services::audit::log_lossy(
         pool,
         actor_id,

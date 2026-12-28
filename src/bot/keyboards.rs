@@ -12,6 +12,7 @@ use crate::bot::rendering::{Renderer, truncate};
 use crate::domain::{Category, CustomEmoji, Material, Status};
 use crate::localization::Locales;
 use crate::services::catalog::Page;
+use crate::services::emoji::DesignIcon;
 use crate::services::materials::MaterialFull;
 use crate::services::settings::SettingsView;
 
@@ -49,8 +50,8 @@ pub const CTX_MENU: &str = "m";
 pub const MAIN_MENU_COLUMNS: usize = 2;
 pub const MAIN_MENU_PAGE_SIZE: i64 = 12;
 
-/// Icon grids (emoji registry list and icon picker): five buttons per row.
-pub const EMOJI_GRID_COLUMNS: usize = 5;
+/// Icon grids (emoji registry list and icon picker): four buttons per row.
+pub const EMOJI_GRID_COLUMNS: usize = 4;
 
 /// Button caption for a registry emoji: the admin label when set, otherwise
 /// the 1-based registry number, so entries that share the same fallback
@@ -58,15 +59,40 @@ pub const EMOJI_GRID_COLUMNS: usize = 5;
 /// `icon_custom_emoji_id`.
 fn emoji_caption(item: &CustomEmoji, index: usize) -> String {
     if item.label.is_empty() {
-        format!("#{}", index + 1)
+        let position = if item
+            .set_name
+            .eq_ignore_ascii_case(crate::services::emoji::DESIGN_PACK)
+            && item.position >= 0
+        {
+            item.position as usize
+        } else {
+            index
+        };
+        format!("#{}", position + 1)
     } else {
         truncate(&item.label, 20)
+    }
+}
+
+/// An icon-bearing keyboard button keeps its Unicode label until serialization.
+/// Rich buttons reuse the prefix as alternative text, and classic buttons omit
+/// it only when sending `icon_custom_emoji_id`.
+pub(super) fn custom_button_label(text: &str) -> (&str, &str) {
+    const FALLBACKS: &[&str] = &[
+        "⬅️", "◀️", "▶️", "✅", "❌", "🕘", "🌐", "📁", "⚙️", "📊", "🗑", "🏷",
+    ];
+    match text.split_once(' ') {
+        Some((prefix, label)) if FALLBACKS.contains(&prefix) && !label.is_empty() => {
+            (prefix, label)
+        }
+        _ => ("▪", text),
     }
 }
 
 pub struct Kb<'a> {
     pub r: Renderer<'a>,
     pub icons: bool,
+    design_icons: Option<&'a std::sync::RwLock<Vec<String>>>,
 }
 
 impl<'a> Kb<'a> {
@@ -74,7 +100,45 @@ impl<'a> Kb<'a> {
         Self {
             r: Renderer::new(locales, locale),
             icons,
+            design_icons: None,
         }
+    }
+
+    pub fn with_design_icons(mut self, icons: &'a std::sync::RwLock<Vec<String>>) -> Self {
+        self.design_icons = Some(icons);
+        self
+    }
+
+    fn labeled(&self, key: &str, callback: String) -> InlineKeyboardButton {
+        use DesignIcon::*;
+        let mut text = self.r.t(key);
+        let icon = match key {
+            "common.back" | "common.prev" => Back,
+            "common.next" => Next,
+            "common.confirm" => Confirm,
+            "common.cancel" => Cancel,
+            "menu.latest" => Latest,
+            "menu.language" | "admin.localization" => Language,
+            "admin.categories" => Categories,
+            "admin.settings" => Settings,
+            "admin.stats" => Information,
+            "admin.delete" | "admin.remove_admin" => Warning,
+            _ => return self.plain(text, callback),
+        };
+        if self.icons
+            && let Some(icons) = self.design_icons
+        {
+            let icons = icons.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(id) = icon.id(&icons) {
+                match key {
+                    "common.prev" => text = format!("{text} {}", self.r.t("common.prev_page")),
+                    "common.next" => text = format!("{text} {}", self.r.t("common.next_page")),
+                    _ => {}
+                }
+                return self.button(text, callback, Some(id), None);
+            }
+        }
+        self.plain(text, callback)
     }
 
     fn button(
@@ -102,19 +166,13 @@ impl<'a> Kb<'a> {
 
     /// Category button label: custom icon when available, standard emoji otherwise.
     fn category_button(&self, category: &Category, callback: String) -> InlineKeyboardButton {
-        let name = truncate(&category.name, 40);
-        match (self.icons, category.icon_emoji_id.as_deref()) {
-            (true, Some(icon)) => self.button(name, callback, Some(icon), None),
-            _ => self.plain(format!("📁 {name}"), callback),
-        }
+        let label = format!("📁 {}", truncate(&category.name, 40));
+        self.button(label, callback, category.icon_emoji_id.as_deref(), None)
     }
 
     fn status_button(&self, status: &Status, callback: String) -> InlineKeyboardButton {
-        let name = truncate(&status.name, 40);
-        match (self.icons, status.icon_emoji_id.as_deref()) {
-            (true, Some(icon)) => self.button(name, callback, Some(icon), None),
-            _ => self.plain(format!("🏷 {name}"), callback),
-        }
+        let label = format!("🏷 {}", truncate(&status.name, 40));
+        self.button(label, callback, status.icon_emoji_id.as_deref(), None)
     }
 
     fn material_button(
@@ -136,19 +194,19 @@ impl<'a> Kb<'a> {
     fn pager(&self, page: &Page, mk: impl Fn(u32) -> String) -> Vec<InlineKeyboardButton> {
         let mut row = Vec::new();
         if page.has_prev() {
-            row.push(self.plain(self.r.t("common.prev"), mk(page.number - 1)));
+            row.push(self.labeled("common.prev", mk(page.number - 1)));
         }
         if page.total_pages() > 1 {
             row.push(self.plain(self.r.page_label(page), "rd.noop".to_string()));
         }
         if page.has_next() {
-            row.push(self.plain(self.r.t("common.next"), mk(page.number.saturating_add(1))));
+            row.push(self.labeled("common.next", mk(page.number.saturating_add(1))));
         }
         row
     }
 
     fn back_button(&self, callback: String) -> InlineKeyboardButton {
-        self.plain(self.r.t("common.back"), callback)
+        self.labeled("common.back", callback)
     }
 
     // ----- user keyboards -----
@@ -179,13 +237,13 @@ impl<'a> Kb<'a> {
             sections.push(self.plain(self.r.t("menu.search"), cb("search", &[])));
         }
         if settings.sections.latest {
-            sections.push(self.plain(self.r.t("menu.latest"), cb("latest", &["0"])));
+            sections.push(self.labeled("menu.latest", cb("latest", &["0"])));
         }
         if !sections.is_empty() {
             builder = builder.row(sections);
         }
         if settings.sections.language {
-            builder = builder.row([self.plain(self.r.t("menu.language"), cb("lang", &[]))]);
+            builder = builder.row([self.labeled("menu.language", cb("lang", &[]))]);
         }
         builder.as_markup()
     }
@@ -340,7 +398,7 @@ impl<'a> Kb<'a> {
         builder = builder.row([self.plain(self.r.t("admin.add_material"), cb("a_mnew", &[]))]);
         builder = builder.row([
             self.plain(self.r.t("admin.materials"), cb("a_mats", &["0"])),
-            self.plain(self.r.t("admin.categories"), cb("a_cats", &[])),
+            self.labeled("admin.categories", cb("a_cats", &[])),
         ]);
         builder = builder.row([
             self.plain(self.r.t("admin.statuses"), cb("a_statuses", &[])),
@@ -350,10 +408,10 @@ impl<'a> Kb<'a> {
             builder = builder.row([self.plain(self.r.t("admin.admins"), cb("a_admins", &[]))]);
         }
         builder = builder.row([
-            self.plain(self.r.t("admin.stats"), cb("a_stats", &[])),
+            self.labeled("admin.stats", cb("a_stats", &[])),
             self.plain(self.r.t("admin.audit"), cb("a_audit", &["0"])),
         ]);
-        builder = builder.row([self.plain(self.r.t("admin.settings"), cb("a_settings", &[]))]);
+        builder = builder.row([self.labeled("admin.settings", cb("a_settings", &[]))]);
         builder = builder.row([self.plain(self.r.t("admin.user_menu"), cb("menu", &["0"]))]);
         builder.as_markup()
     }
@@ -442,12 +500,8 @@ impl<'a> Kb<'a> {
             )]);
         }
         builder = builder.row([
-            self.button(
-                self.r.t("admin.delete"),
-                cb("a_mdel", &[&id]),
-                None,
-                Some("danger"),
-            ),
+            self.labeled("admin.delete", cb("a_mdel", &[&id]))
+                .style("danger"),
             self.back_button(cb("a_mats", &["0"])),
         ]);
         builder.as_markup()
@@ -462,18 +516,12 @@ impl<'a> Kb<'a> {
         no_args: &[&str],
     ) -> InlineKeyboardMarkup {
         InlineKeyboardBuilder::new()
-            .row([self.button(
-                self.r.t("common.confirm"),
-                cb(yes_action, yes_args),
-                None,
-                Some("success"),
-            )])
-            .row([self.button(
-                self.r.t("common.cancel"),
-                cb(no_action, no_args),
-                None,
-                Some("danger"),
-            )])
+            .row([self
+                .labeled("common.confirm", cb(yes_action, yes_args))
+                .style("success")])
+            .row([self
+                .labeled("common.cancel", cb(no_action, no_args))
+                .style("danger")])
             .as_markup()
     }
 
@@ -489,13 +537,18 @@ impl<'a> Kb<'a> {
                 Some(parent) => format!("↳ {parent} / "),
                 None => String::new(),
             };
-            let hidden = if view.is_hidden {
-                self.r.t("admin.hidden_mark")
+            let name = truncate(&view.name, 30);
+            let label = if view.is_hidden {
+                format!("📁 {} {prefix}{name}", self.r.t("admin.hidden_mark"))
             } else {
-                String::new()
+                format!("📁 {prefix}{name}")
             };
-            let label = format!("{hidden}📁 {prefix}{}", truncate(&view.name, 30));
-            builder = builder.row([self.plain(label, cb("a_cat", &[&id]))]);
+            builder = builder.row([self.button(
+                label,
+                cb("a_cat", &[&id]),
+                view.icon_emoji_id.as_deref(),
+                None,
+            )]);
         }
         builder = builder.row([
             self.plain(self.r.t("admin.add_category"), cb("a_cnew", &[])),
@@ -545,12 +598,8 @@ impl<'a> Kb<'a> {
             builder = builder.row([self.plain(self.r.t("admin.hide_cat"), cb("a_chide", &[&id]))]);
         }
         builder = builder.row([
-            self.button(
-                self.r.t("admin.delete"),
-                cb("a_cdel", &[&id]),
-                None,
-                Some("danger"),
-            ),
+            self.labeled("admin.delete", cb("a_cdel", &[&id]))
+                .style("danger"),
             self.back_button(cb("a_cats", &[])),
         ]);
         builder.as_markup()
@@ -598,12 +647,8 @@ impl<'a> Kb<'a> {
                 self.plain(self.r.t("admin.move_down"), cb("a_sdown", &[&id])),
             ])
             .row([
-                self.button(
-                    self.r.t("admin.delete"),
-                    cb("a_sdel", &[&id]),
-                    None,
-                    Some("danger"),
-                ),
+                self.labeled("admin.delete", cb("a_sdel", &[&id]))
+                    .style("danger"),
                 self.back_button(cb("a_statuses", &[])),
             ])
             .as_markup()
@@ -665,7 +710,7 @@ impl<'a> Kb<'a> {
         )]);
         builder = builder.row([
             self.back_button(cb("a_mback", &[])),
-            self.plain(self.r.t("common.cancel"), cb("a_mcancel", &[])),
+            self.labeled("common.cancel", cb("a_mcancel", &[])),
         ]);
         builder.as_markup()
     }
@@ -705,16 +750,12 @@ impl<'a> Kb<'a> {
                 ""
             };
             let name = truncate(&category.name, 36);
-            let button = match (self.icons, category.icon_emoji_id.as_deref()) {
-                (true, Some(icon)) => self.button(
-                    format!("{mark}{name}"),
-                    cb("a_mcat", &[&id]),
-                    Some(icon),
-                    None,
-                ),
-                _ => self.plain(format!("{mark}📁 {name}"), cb("a_mcat", &[&id])),
-            };
-            builder = builder.row([button]);
+            builder = builder.row([self.button(
+                format!("📁 {mark}{name}"),
+                cb("a_mcat", &[&id]),
+                category.icon_emoji_id.as_deref(),
+                None,
+            )]);
         }
         builder = builder.row([
             self.button(
@@ -723,7 +764,7 @@ impl<'a> Kb<'a> {
                 None,
                 Some("success"),
             ),
-            self.plain(self.r.t("common.cancel"), cb("a_mcancel", &[])),
+            self.labeled("common.cancel", cb("a_mcancel", &[])),
         ]);
         builder.as_markup()
     }
@@ -745,8 +786,12 @@ impl<'a> Kb<'a> {
                 ""
             };
             let name = truncate(&category.name, 36);
-            builder = builder
-                .row([self.plain(format!("{mark}📁 {name}"), cb("a_msetcat", &[&mid, &id]))]);
+            builder = builder.row([self.button(
+                format!("📁 {mark}{name}"),
+                cb("a_msetcat", &[&mid, &id]),
+                category.icon_emoji_id.as_deref(),
+                None,
+            )]);
         }
         builder = builder.row([
             self.button(
@@ -771,7 +816,7 @@ impl<'a> Kb<'a> {
             )])
             .row([
                 self.back_button(cb("a_mback", &[])),
-                self.plain(self.r.t("common.cancel"), cb("a_mcancel", &[])),
+                self.labeled("common.cancel", cb("a_mcancel", &[])),
             ])
             .as_markup()
     }
@@ -784,7 +829,7 @@ impl<'a> Kb<'a> {
         builder
             .row([
                 self.back_button(cb("a_mback", &[])),
-                self.plain(self.r.t("common.cancel"), cb("a_mcancel", &[])),
+                self.labeled("common.cancel", cb("a_mcancel", &[])),
             ])
             .as_markup()
     }
@@ -799,7 +844,7 @@ impl<'a> Kb<'a> {
             )])
             .row([
                 self.back_button(cb("a_mback", &[])),
-                self.plain(self.r.t("common.cancel"), cb("a_mcancel", &[])),
+                self.labeled("common.cancel", cb("a_mcancel", &[])),
             ])
             .as_markup()
     }
@@ -866,7 +911,7 @@ impl<'a> Kb<'a> {
             .as_markup()
     }
 
-    /// Icon picker used by the IconPick dialog (paginated, five icons per row).
+    /// Icon picker used by the IconPick dialog (paginated, four icons per row).
     /// Each button carries the real `icon_custom_emoji_id` plus a short
     /// caption (label or registry number). Admins can also send a custom
     /// emoji directly in the chat (handled in handlers/dialogs.rs).
@@ -900,7 +945,7 @@ impl<'a> Kb<'a> {
         }
         builder = builder.row([
             self.plain(self.r.t("dialog.icon_clear"), cb("a_iclear", &[])),
-            self.plain(self.r.t("common.cancel"), cb("a_icancel", &[])),
+            self.labeled("common.cancel", cb("a_icancel", &[])),
         ]);
         builder.as_markup()
     }
@@ -941,12 +986,9 @@ impl<'a> Kb<'a> {
         let mut builder = InlineKeyboardBuilder::new();
         for admin in admins {
             let id = admin.id.to_string();
-            builder = builder.row([self.button(
-                self.r.t("admin.remove_admin"),
-                cb("a_adel", &[&id]),
-                None,
-                Some("danger"),
-            )]);
+            builder = builder.row([self
+                .labeled("admin.remove_admin", cb("a_adel", &[&id]))
+                .style("danger")]);
         }
         builder = builder.row([
             self.plain(self.r.t("admin.add_admin"), cb("a_aadd", &[])),
@@ -964,7 +1006,7 @@ impl<'a> Kb<'a> {
             ),
             cb("a_set", &["bot_name"]),
         )]);
-        builder = builder.row([self.plain(self.r.t("admin.localization"), cb("a_loc", &[]))]);
+        builder = builder.row([self.labeled("admin.localization", cb("a_loc", &[]))]);
         builder = builder.row([self.plain(
             self.r.tf(
                 "admin.set_page_size",
@@ -992,6 +1034,10 @@ impl<'a> Kb<'a> {
         builder = builder.row([self.plain(
             section_label("admin.rich_menu", settings.rich_menu_enabled),
             cb("a_toggle", &["rich"]),
+        )]);
+        builder = builder.row([self.plain(
+            section_label("admin.menu_title", settings.menu_title_enabled),
+            cb("a_toggle", &["title"]),
         )]);
         builder = builder.row([self.plain(
             section_label("admin.branding", settings.branding_enabled),
@@ -1026,7 +1072,7 @@ impl<'a> Kb<'a> {
 
     pub fn admin_stats(&self) -> InlineKeyboardMarkup {
         InlineKeyboardBuilder::new()
-            .row([self.plain(self.r.t("admin.stats"), cb("a_stats", &[]))])
+            .row([self.labeled("admin.stats", cb("a_stats", &[]))])
             .row([self.back_button(cb("a_menu", &[]))])
             .as_markup()
     }
@@ -1052,6 +1098,7 @@ mod tests {
             sections: Sections::default(),
             rich_menu_enabled: true,
             branding_enabled: true,
+            menu_title_enabled: false,
         }
     }
 
@@ -1076,7 +1123,7 @@ mod tests {
             set_name: "IconsEmoji_JABA".into(),
             fallback_emoji: Some("📁".into()),
             label: label.into(),
-            position: 0,
+            position: id.trim_start_matches("id").parse::<i64>().unwrap() - 1,
             created_at: 0,
         }
     }
@@ -1113,7 +1160,7 @@ mod tests {
         assert_eq!(rows[5].len(), 1);
         // Real custom emoji icons travel on the buttons; captions stay short.
         assert_eq!(rows[0][0].icon_custom_emoji_id.as_deref(), Some("icon1"));
-        assert_eq!(txt(&rows[0][0]), "Cat1");
+        assert_eq!(custom_button_label(txt(&rows[0][0])), ("📁", "Cat1"));
         assert_eq!(rows[0][1].icon_custom_emoji_id.as_deref(), Some("icon2"));
         // Sections row: Search | Latest; then the Language row below.
         assert_eq!(rows[6].len(), 2);
@@ -1155,23 +1202,23 @@ mod tests {
     }
 
     #[test]
-    fn icon_picker_grid_five_per_row_with_real_ids_and_number_captions() {
+    fn icon_picker_grid_four_per_row_with_real_ids_and_number_captions() {
         let locales = locales();
         let kb = Kb::new(&locales, "en", true);
-        let items: Vec<CustomEmoji> = (1..=7).map(|i| emoji(&format!("id{i}"), "")).collect();
+        let items: Vec<CustomEmoji> = (194..=200).map(|i| emoji(&format!("id{i}"), "")).collect();
         let page = Page::new(0, 30, items.len() as i64);
         let markup = kb.icon_picker(&items, &page, 0);
         let rows = &markup.inline_keyboard;
-        // 5 + 2 icon buttons, then the clear/cancel row; no pager (one page).
+        // 4 + 3 icon buttons, then the clear/cancel row; no pager (one page).
         assert_eq!(rows.len(), 3, "rows: {rows:?}");
         assert_eq!(rows[0].len(), EMOJI_GRID_COLUMNS);
-        assert_eq!(rows[1].len(), 2);
+        assert_eq!(rows[1].len(), 3);
         for (i, button) in rows.iter().take(2).flatten().enumerate() {
             assert_eq!(
                 button.icon_custom_emoji_id.as_deref(),
-                Some(format!("id{}", i + 1).as_str())
+                Some(format!("id{}", 194 + i).as_str())
             );
-            assert_eq!(txt(button), format!("#{}", i + 1));
+            assert_eq!(txt(button), format!("#{}", 194 + i));
             assert_eq!(
                 button.callback_data.as_deref(),
                 Some(format!("rd.a_ipick.{i}").as_str())

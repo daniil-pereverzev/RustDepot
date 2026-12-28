@@ -414,6 +414,82 @@ async fn emoji_assignment_requires_registry_membership() {
 }
 
 #[tokio::test]
+async fn design_pack_assigns_model_icons_without_overwriting_manual_choices() {
+    use rustdepot::database::repositories::emoji::NewEmoji;
+    let db = setup().await;
+    let mut conn = db.conn().await;
+    let claude = CategoryRepo::list_all(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|category| category.name == "Claude")
+        .unwrap();
+    drop(conn);
+    services::emoji::assign_category_icon(&db.pool, 4242, claude.id, None)
+        .await
+        .unwrap();
+
+    let items = (1..=200)
+        .map(|position| NewEmoji {
+            custom_emoji_id: (8000 + position).to_string(),
+            fallback_emoji: None,
+        })
+        .collect();
+    services::emoji::import(&db.pool, 4242, services::emoji::DESIGN_PACK, items)
+        .await
+        .unwrap();
+    let new_category = services::categories::create(&db.pool, 4242, None, "Midjourney", "")
+        .await
+        .unwrap();
+    assert_eq!(new_category.icon_emoji_id.as_deref(), Some("8038"));
+    services::emoji::assign_category_icon(&db.pool, 4242, new_category.id, Some("8024"))
+        .await
+        .unwrap();
+
+    let replacement = (1..=200)
+        .map(|position| NewEmoji {
+            custom_emoji_id: (9000 + position).to_string(),
+            fallback_emoji: None,
+        })
+        .collect();
+    services::emoji::import(&db.pool, 4242, "iconsemoji_jaba", replacement)
+        .await
+        .unwrap();
+
+    let mut conn = db.conn().await;
+    let categories = CategoryRepo::list_all(&mut conn).await.unwrap();
+    let icon = |name| {
+        categories
+            .iter()
+            .find(|category| category.name == name)
+            .unwrap()
+            .icon_emoji_id
+            .as_deref()
+    };
+    assert_eq!(icon("ChatGPT"), Some("9034"));
+    assert_eq!(icon("Claude"), None);
+    assert_eq!(icon("GLM"), None);
+    assert_eq!(icon("Midjourney"), Some("8024"));
+
+    let chatgpt = categories
+        .iter()
+        .find(|category| category.name == "ChatGPT")
+        .unwrap();
+    drop(conn);
+    services::categories::rename(&db.pool, 4242, chatgpt.id, "Other AI")
+        .await
+        .unwrap();
+    let mut conn = db.conn().await;
+    assert!(
+        CategoryRepo::require(&mut conn, chatgpt.id)
+            .await
+            .unwrap()
+            .icon_emoji_id
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn page_math_edges() {
     let page = Page::new(0, 8, 8);
     assert_eq!(page.total_pages(), 1);

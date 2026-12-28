@@ -15,60 +15,46 @@ pub const GREETING_ENABLED: &str = "menu.greeting_enabled";
 pub const FOOTER_ENABLED: &str = "footer.enabled";
 pub const FOOTER_HOSTED_BY: &str = "footer.hosted_by";
 pub const FOOTER_DEVELOPED_BY: &str = "footer.developed_by";
-pub const FOOTER_POWERED_BY: &str = "footer.powered_by";
 pub const FOOTER_HOSTING_NAME: &str = "footer.hosting_name";
 pub const FOOTER_HOSTING_URL: &str = "footer.hosting_url";
 pub const FOOTER_DEVELOPER_NAME: &str = "footer.developer_name";
 pub const FOOTER_DEVELOPER_URL: &str = "footer.developer_url";
-pub const FOOTER_PROJECT_NAME: &str = "footer.project_name";
-pub const FOOTER_PROJECT_URL: &str = "footer.project_url";
 
-pub const FOOTER_LABEL_KEYS: [&str; 3] = [FOOTER_HOSTED_BY, FOOTER_DEVELOPED_BY, FOOTER_POWERED_BY];
-pub const FOOTER_LINK_KEYS: [&str; 6] = [
+pub const FOOTER_LABEL_KEYS: [&str; 2] = [FOOTER_HOSTED_BY, FOOTER_DEVELOPED_BY];
+pub const FOOTER_LINK_KEYS: [&str; 4] = [
     FOOTER_HOSTING_NAME,
     FOOTER_HOSTING_URL,
     FOOTER_DEVELOPER_NAME,
     FOOTER_DEVELOPER_URL,
-    FOOTER_PROJECT_NAME,
-    FOOTER_PROJECT_URL,
 ];
-pub const FOOTER_CONTENT_KEYS: [&str; 9] = [
+pub const FOOTER_CONTENT_KEYS: [&str; 6] = [
     FOOTER_HOSTED_BY,
     FOOTER_DEVELOPED_BY,
-    FOOTER_POWERED_BY,
     FOOTER_HOSTING_NAME,
     FOOTER_HOSTING_URL,
     FOOTER_DEVELOPER_NAME,
     FOOTER_DEVELOPER_URL,
-    FOOTER_PROJECT_NAME,
-    FOOTER_PROJECT_URL,
 ];
 /// Callback code, storage key and label key for each editable footer field.
 /// Sharing this table keeps keyboard callbacks and dialog validation aligned.
-pub const FOOTER_FIELDS: [(&str, &str, &str); 9] = [
+pub const FOOTER_FIELDS: [(&str, &str, &str); 6] = [
     ("hb", FOOTER_HOSTED_BY, "admin.field_hosted_by"),
     ("db", FOOTER_DEVELOPED_BY, "admin.field_developed_by"),
-    ("pb", FOOTER_POWERED_BY, "admin.field_powered_by"),
     ("hn", FOOTER_HOSTING_NAME, "admin.field_hosting_name"),
     ("hu", FOOTER_HOSTING_URL, "admin.field_hosting_url"),
     ("dn", FOOTER_DEVELOPER_NAME, "admin.field_developer_name"),
     ("du", FOOTER_DEVELOPER_URL, "admin.field_developer_url"),
-    ("pn", FOOTER_PROJECT_NAME, "admin.field_project_name"),
-    ("pu", FOOTER_PROJECT_URL, "admin.field_project_url"),
 ];
-pub const OVERRIDABLE_KEYS: [&str; 12] = [
+pub const OVERRIDABLE_KEYS: [&str; 9] = [
     GREETING,
     GREETING_ENABLED,
     FOOTER_ENABLED,
     FOOTER_HOSTED_BY,
     FOOTER_DEVELOPED_BY,
-    FOOTER_POWERED_BY,
     FOOTER_HOSTING_NAME,
     FOOTER_HOSTING_URL,
     FOOTER_DEVELOPER_NAME,
     FOOTER_DEVELOPER_URL,
-    FOOTER_PROJECT_NAME,
-    FOOTER_PROJECT_URL,
 ];
 
 const STORAGE_PREFIX: &str = "locale.";

@@ -54,7 +54,7 @@ Open **Categories**. Each category shows: ID, parent, position, hidden flag, chi
 - **Edit parent** — choose a new parent or "Root (no parent)". Cycles are prevented: a category cannot be its own parent or be moved into its own subtree.
 - **Up / Down** — reorder among siblings (positions are normalized to 10, 20, 30, …).
 - **Hide / Show** — hidden categories disappear from user navigation; materials linked only to hidden categories become invisible (visibility is re-checked on every access).
-- **Icon** — assign a custom emoji from the registry (see [custom-emoji.md](custom-emoji.md)). The picker shows a five-per-row grid; every button carries the real `icon_custom_emoji_id` plus a short caption (the admin label, or the registry number `#N` when unlabeled, so entries sharing a fallback Unicode emoji stay distinguishable). Instead of the grid you can also **send the custom emoji itself into the chat** — Telegram authenticates the id in the message entity, so it is assigned immediately (and registered in the registry if its pack was never imported).
+- **Icon** — assign a custom emoji from the [registry](custom-emoji.md). The picker paginates a four-column grid and shows the admin label or `#N`. Choose **No icon** to clear the assignment and use the Unicode folder. You can also send a custom emoji directly in the chat to register and assign its ID.
 - **Set/Replace banner** — upload a photo that becomes this category's banner (stored as a Telegram `file_id`). **Clear banner** removes it. Priority is: category upload → matching embedded standard category artwork (when enabled) → instance-wide upload → text only. Rich navigation changes photo, text, buttons, and footer in one message with `EditMessageText::rich_message`; classic photo→photo navigation uses `editMessageMedia`. **Back** restores the previous screen. Classic photo→text navigation sends one new text message rather than leaving the old banner attached.
 - **Delete** — shows a confirmation with the impact: "Children: N, material links: M. Materials are NOT deleted; children move up one level." On confirm, child categories are re-parented to the deleted category's parent and the material links are removed. **Materials themselves are never deleted by category deletion.**
 
@@ -70,7 +70,7 @@ Open **Statuses**. Five defaults are seeded on first run: Tested, Partially work
 
 ## Custom emoji (Icons)
 
-Open **Icons** to import sticker sets, browse the registry, label icons, and assign them to categories and statuses. The full procedure, including the `IconsEmoji_JABA` example, id verification, the Telegram Premium requirement, and troubleshooting, is in **[custom-emoji.md](custom-emoji.md)**. In short: Import sticker set → enter the set short name → the bot calls `getStickerSet` and stores the custom emoji ids → set labels → assign icons via the category/status **Icon** buttons (grid or by sending the emoji directly in chat). Registry lists use a five-per-row grid with real icons and `#N` captions. If Telegram rejects custom emoji, the bot automatically falls back to plain buttons process-wide until the next restart.
+Open **Icons** to import sticker sets, browse the registry, label icons, and assign them to categories and statuses. Registry lists use a four-column grid. The default pack assigns matching category logos automatically and respects manual choices. If Telegram rejects custom emoji, the bot uses its Unicode fallbacks until the next restart. See [Custom emoji](custom-emoji.md) for import and troubleshooting details.
 
 ## Administrator management (owner only)
 
@@ -85,7 +85,8 @@ Open **Settings**:
 
 - **Bot name** — 1–100 characters; shown in the main menu heading.
 - **Localization** — configure the greeting and footer independently for **EN**, **UK**, and **RU**. Each language has its own edit, preview, enable/disable, and confirmed restore-default actions. Footer labels, link names, and HTTP(S) URLs are editable separately. Changing a user's language automatically selects that language's greeting and footer. Back or another localization navigation action cancels a pending free-input edit, so unrelated text cannot overwrite an older value.
-- **Rich messages** — enable or disable the rich main-menu representation globally. Rich mode uses block photos, built-in button rows, and a real footer block. If Telegram rejects a rich request, the bot falls back to classic messages for the rest of the process; the persistent setting is not silently rewritten.
+- **Rich messages** — enable or disable the rich main menu globally. Rich mode uses block photos, built-in button rows, and two centered credit lines. If Telegram rejects a rich request, the bot switches to classic messages for the rest of the process.
+- **Menu title** — show the configured bot name beneath the main-menu banner. The title is hidden by default.
 - **Standard banners** — enable or disable the embedded PromptDepot/category artwork globally. Admin-uploaded banners still take priority. Embedded PNGs are part of the executable, so a prebuilt binary needs no asset directory.
 - **Banner** — upload a photo to use as the instance-wide fallback banner, or clear it. The banner is stored as a Telegram `file_id`, so it is bound to this bot instance.
 - **Default locale** — `en`, `uk`, or `ru`; used for users who have not chosen a language and for seeded content names. Accepted aliases are normalized to these canonical codes.
@@ -98,7 +99,7 @@ Greetings support the same safe formatting subset in rich and classic modes: bol
 
 Classic delivery rejects content **before contacting Telegram** when its conservative raw-HTML UTF-16 length exceeds 4,096 units for a text message or 1,024 units for a photo caption; the appended classic footer counts toward that limit. Shorten over-limit admin content rather than expecting Telegram to accept it. Rich and classic mode transitions, and classic photo→text transitions, explicitly send one new message because Telegram does not document a safe in-place conversion for every case.
 
-Default footer links are **Foxter** (`https://foxter.net`), **pereverzev** (`https://t.me/Zil6n`), and **RustDepot** (the project repository). They can be changed or disabled per language. Restoring defaults is destructive and requires confirmation; footer reset is transactional and does not reset the greeting.
+The footer defaults to two linked credits for **Foxter** (`https://foxter.net`) and **pereverzev** (`https://t.me/Zil6n`). Each language has its own labels, names, links, and enablement. Restoring footer defaults requires confirmation and leaves the language's greeting in place.
 
 ## Statistics
 

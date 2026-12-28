@@ -364,7 +364,7 @@ async fn preview_greeting(
         bot,
         chat_id,
         target,
-        View::user_text(text, Some(kb.back_only(cb("a_loc", &[locale]))), locale),
+        View::user_text(text, Some(kb.back_only(cb("a_loc", &[locale])))),
     )
     .await
     .map_err(tg)
@@ -389,9 +389,8 @@ async fn preview_footer(
         bot,
         chat_id,
         target,
-        View::user_text(text, Some(kb.back_only(cb("a_loc", &[locale]))), locale)
-            .with_rich_footer()
-            .with_classic_footer(preview.footer_view()),
+        View::user_text(text, Some(kb.back_only(cb("a_loc", &[locale]))))
+            .with_footer(preview.footer_view()),
     )
     .await
     .map_err(tg)

@@ -48,6 +48,7 @@ impl Ctx {
 
     pub fn kb(&self) -> Kb<'_> {
         Kb::new(&self.app.locales, &self.locale, self.app.icons_enabled())
+            .with_design_icons(&self.app.design_icons)
     }
 
     pub async fn settings(&self) -> Result<services::settings::SettingsView> {

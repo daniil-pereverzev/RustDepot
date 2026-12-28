@@ -20,6 +20,18 @@ fn audited(sql: String) -> sqlx::AssertSqlSafe<String> {
 pub struct CategoryRepo;
 
 impl CategoryRepo {
+    pub async fn max_sibling_position(
+        conn: &mut SqliteConnection,
+        parent_id: Option<i64>,
+    ) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(MAX(position), 0) FROM categories WHERE parent_id IS ?1",
+        )
+        .bind(parent_id)
+        .fetch_one(conn)
+        .await?)
+    }
+
     pub async fn create(
         conn: &mut SqliteConnection,
         parent_id: Option<i64>,
@@ -93,12 +105,25 @@ impl CategoryRepo {
         Ok(())
     }
 
+    pub async fn apply_default_icon(
+        conn: &mut SqliteConnection,
+        id: i64,
+        icon: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE categories SET icon_emoji_id = ?2 WHERE id = ?1 AND icon_manually_set = 0 AND icon_emoji_id IS NOT ?2")
+            .bind(id)
+            .bind(icon)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_icon(
         conn: &mut SqliteConnection,
         id: i64,
         icon_emoji_id: Option<&str>,
     ) -> Result<()> {
-        sqlx::query("UPDATE categories SET icon_emoji_id = ?2, updated_at = ?3 WHERE id = ?1")
+        sqlx::query("UPDATE categories SET icon_emoji_id = ?2, icon_manually_set = 1, updated_at = ?3 WHERE id = ?1")
             .bind(id)
             .bind(icon_emoji_id)
             .bind(now_unix())
@@ -197,9 +222,9 @@ impl CategoryRepo {
     pub async fn ancestors(conn: &mut SqliteConnection, id: i64) -> Result<Vec<Category>> {
         let rows = sqlx::query_as::<_, Category>(
             "WITH RECURSIVE anc (id, parent_id, name, description, icon_emoji_id, position, is_hidden, created_at, updated_at, banner_file_id, depth) AS (\
-                 SELECT c.*, 0 FROM categories c WHERE c.id = ?1 \
+                 SELECT c.id, c.parent_id, c.name, c.description, c.icon_emoji_id, c.position, c.is_hidden, c.created_at, c.updated_at, c.banner_file_id, 0 FROM categories c WHERE c.id = ?1 \
                  UNION ALL \
-                 SELECT p.*, a.depth + 1 FROM categories p JOIN anc a ON p.id = a.parent_id\
+                 SELECT p.id, p.parent_id, p.name, p.description, p.icon_emoji_id, p.position, p.is_hidden, p.created_at, p.updated_at, p.banner_file_id, a.depth + 1 FROM categories p JOIN anc a ON p.id = a.parent_id\
              ) \
              SELECT id, parent_id, name, description, icon_emoji_id, position, is_hidden, created_at, updated_at, banner_file_id \
              FROM anc ORDER BY depth DESC",

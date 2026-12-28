@@ -602,27 +602,18 @@ async fn import_sticker_set(
     if set_name.is_empty() {
         return show_text(app, bot, chat_id, r.t("dialog.emoji_import_failed")).await;
     }
-    let result = bot
-        .send(telers::methods::GetStickerSet::new(set_name))
-        .await;
-    match result {
-        Ok(set) => {
-            let mut items = Vec::new();
-            for sticker in set.stickers.iter() {
-                if let Some(id) = sticker.custom_emoji_id() {
-                    items.push(crate::database::repositories::emoji::NewEmoji {
-                        custom_emoji_id: id.to_string(),
-                        fallback_emoji: sticker.emoji().map(str::to_string),
-                    });
-                }
-            }
-            match services::emoji::import(&app.pool, ctx.user.id, &set.name, items).await {
+    match crate::bot::emoji::fetch_pack(bot, set_name).await {
+        Ok((name, items)) => {
+            match services::emoji::import(&app.pool, ctx.user.id, &name, items).await {
                 Ok(count) => {
+                    if name.eq_ignore_ascii_case(services::emoji::DESIGN_PACK) {
+                        app.refresh_design_icons().await?;
+                    }
                     let text = r.tf(
                         "dialog.emoji_imported",
                         &[
                             ("count", &count.to_string()),
-                            ("set", &crate::bot::rendering::escape_html(&set.name)),
+                            ("set", &crate::bot::rendering::escape_html(&name)),
                         ],
                     );
                     show_text(app, bot, chat_id, text).await

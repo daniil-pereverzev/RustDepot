@@ -8,15 +8,15 @@
 use telers::types::{
     InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputRichBlock,
     InputRichBlockBlockQuotation, InputRichBlockButtons, InputRichBlockExpandableBlockQuotation,
-    InputRichBlockFooter, InputRichBlockParagraph, InputRichBlockPhoto, InputRichMessage,
+    InputRichBlockParagraph, InputRichBlockPhoto, InputRichBlockPullQuotation, InputRichMessage,
     RichMessageButton, RichText, RichTextBold, RichTextCode, RichTextCustomEmoji, RichTextUrl,
 };
 
 use crate::bot::branding::PhotoSource;
-use crate::localization::Locales;
+use crate::bot::keyboards::custom_button_label;
+use crate::bot::rendering::localization::{Footer, SPONSOR_FALLBACK};
 
 const MAX_BUTTONS_PER_ROW: usize = 8;
-const ICON_ALTERNATIVE: &str = "▪";
 
 /// Build a block-based rich message. The optional footer is appended after
 /// all built-in button rows, as required by the main-menu layout.
@@ -24,9 +24,7 @@ pub fn build_message(
     text: &str,
     markup: Option<&InlineKeyboardMarkup>,
     photo: Option<&PhotoSource>,
-    show_footer: bool,
-    locales: &Locales,
-    locale: &str,
+    footer: Option<(&Footer, Option<&str>)>,
     icons_enabled: bool,
 ) -> Option<InputRichMessage> {
     let mut blocks = Vec::new();
@@ -50,8 +48,10 @@ pub fn build_message(
         }
     }
 
-    if show_footer && locales.text(locale, "footer.enabled") == "1" {
-        blocks.push(InputRichBlockFooter::new(footer_text(locales, locale)?).into());
+    if let Some((footer, sponsor_icon)) = footer {
+        for line in footer_lines(footer, sponsor_icon.filter(|_| icons_enabled))? {
+            blocks.push(InputRichBlockPullQuotation::new(line).into());
+        }
     }
     if blocks.is_empty() {
         return None;
@@ -251,11 +251,14 @@ fn rich_button(button: &InlineKeyboardButton, icons_enabled: bool) -> Option<Ric
     }
 
     let mut text_parts = Vec::new();
+    let mut label = button.text.as_ref();
     if icons_enabled && let Some(icon) = button.icon_custom_emoji_id.as_deref() {
-        text_parts.push(RichTextCustomEmoji::new(icon, ICON_ALTERNATIVE).into());
+        let (fallback, plain_label) = custom_button_label(label);
+        label = plain_label;
+        text_parts.push(RichTextCustomEmoji::new(icon, fallback).into());
         text_parts.push(plain(" "));
     }
-    text_parts.push(plain(button.text.to_string()));
+    text_parts.push(plain(label));
 
     let mut rich = RichMessageButton::new(join_parts(text_parts));
     rich.style = button.style.clone();
@@ -284,52 +287,33 @@ fn linked(text: &str, url: &str) -> Option<RichText> {
     }
 }
 
-fn push_link_parts(parts: &mut Vec<RichText>, name: &str, url: &str, show_url: bool) -> Option<()> {
-    parts.push(linked(name, url)?);
-    if show_url && valid_link(url) {
-        parts.push(plain(" — "));
-        parts.push(RichTextUrl::new(plain(url), url).into());
-    }
-    Some(())
-}
-
-fn footer_text(locales: &Locales, locale: &str) -> Option<RichText> {
-    let value = |key: &str| locales.text(locale, key);
-    let mut parts = Vec::new();
-    parts.push(parse_inline(&value("footer.hosted_by"))?);
-    parts.push(plain(" "));
-    push_link_parts(
-        &mut parts,
-        &value("footer.hosting_name"),
-        &value("footer.hosting_url"),
-        false,
-    )?;
-
-    parts.push(plain("\n"));
-    parts.push(parse_inline(&value("footer.developed_by"))?);
-    parts.push(plain(" "));
-    push_link_parts(
-        &mut parts,
-        &value("footer.developer_name"),
-        &value("footer.developer_url"),
-        true,
-    )?;
-
-    parts.push(plain("\n"));
-    parts.push(parse_inline(&value("footer.powered_by"))?);
-    parts.push(plain(" "));
-    push_link_parts(
-        &mut parts,
-        &value("footer.project_name"),
-        &value("footer.project_url"),
-        true,
-    )?;
-    Some(join_parts(parts))
+fn footer_lines(footer: &Footer, sponsor_icon: Option<&str>) -> Option<[RichText; 2]> {
+    let [sponsor, developer] = &footer.lines;
+    let bolt = sponsor_icon.map_or_else(
+        || plain(SPONSOR_FALLBACK),
+        |id| RichTextCustomEmoji::new(id, SPONSOR_FALLBACK).into(),
+    );
+    Some([
+        join_parts(vec![
+            bolt,
+            plain(" "),
+            parse_inline(&sponsor.label)?,
+            plain(sponsor.separator),
+            linked(&sponsor.name, &sponsor.url)?,
+        ]),
+        join_parts(vec![
+            parse_inline(&developer.label)?,
+            plain(developer.separator),
+            linked(&developer.name, &developer.url)?,
+        ]),
+    ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bot::rendering::Renderer;
+    use crate::localization::Locales;
     use telers::types::InlineKeyboardButton;
 
     fn locales() -> Locales {
@@ -363,9 +347,10 @@ mod tests {
             "<b>RustDepot</b>\n\nWelcome &amp; friends",
             Some(&markup),
             Some(&photo),
-            true,
-            &locales,
-            "en",
+            Renderer::new(&locales, "en")
+                .footer_view()
+                .as_ref()
+                .map(|footer| (footer, Some("505"))),
             true,
         )
         .expect("supported main menu converts to rich blocks");
@@ -382,7 +367,8 @@ mod tests {
                 "paragraph",
                 "buttons",
                 "buttons",
-                "footer"
+                "pullquote",
+                "pullquote"
             ]
         );
         assert_eq!(value["blocks"][0]["photo"]["media"], "banner-file");
@@ -395,17 +381,16 @@ mod tests {
         assert!(icon_text.contains("101"));
         assert!(icon_text.contains("ChatGPT"));
 
-        let footer = &value["blocks"][5];
-        assert_eq!(footer["type"], "footer");
+        let footer = &value["blocks"].as_array().unwrap()[5..];
         let footer_json = serde_json::to_string(footer).expect("footer JSON");
         for expected in [
-            "⚡ Hosted by",
+            "Project sponsor",
             "Foxter",
             "https://foxter.net",
             "pereverzev",
             "https://t.me/Zil6n",
-            "RustDepot",
-            "https://github.com/daniil-pereverzev/RustDepot",
+            "505",
+            "custom_emoji",
         ] {
             assert!(
                 footer_json.contains(expected),
@@ -416,13 +401,12 @@ mod tests {
 
     #[test]
     fn button_rows_are_chunked_at_eight_and_keep_callback_data() {
-        let locales = locales();
         let buttons: Vec<_> = (0..10)
             .map(|index| button(&format!("B{index}"), &format!("rd.cat.{index}")))
             .collect();
         let markup = InlineKeyboardMarkup::new(vec![buttons]);
-        let message = build_message("Menu", Some(&markup), None, false, &locales, "en", false)
-            .expect("rich message");
+        let message =
+            build_message("Menu", Some(&markup), None, None, false).expect("rich message");
         let value = serde_json::to_value(message).expect("rich JSON");
         let rows: Vec<_> = value["blocks"]
             .as_array()
@@ -440,33 +424,69 @@ mod tests {
     fn footer_is_per_locale_overridable_and_can_be_disabled() {
         let locales = locales();
         for (locale, label) in [
-            ("en", "⚡ Hosted by"),
-            ("ru", "⚡ Хостинг:"),
-            ("uk", "⚡ Хостинг:"),
+            ("en", "Project sponsor"),
+            ("ru", "Спонсор"),
+            ("uk", "Спонсор"),
         ] {
-            let message = build_message("Menu", None, None, true, &locales, locale, false)
-                .expect("localized footer");
+            let message = build_message(
+                "Menu",
+                None,
+                None,
+                Renderer::new(&locales, locale)
+                    .footer_view()
+                    .as_ref()
+                    .map(|footer| (footer, Some("505"))),
+                false,
+            )
+            .expect("localized footer");
             let json = serde_json::to_string(&message).expect("footer JSON");
             assert!(json.contains(label), "{locale}: {json}");
             assert!(json.contains("https://foxter.net"));
         }
 
         locales.set_override("ru", "footer.hosting_name", "Локальный хостинг".into());
-        let customized = build_message("Menu", None, None, true, &locales, "ru", false)
-            .expect("enabled customized footer");
+        let customized = build_message(
+            "Menu",
+            None,
+            None,
+            Renderer::new(&locales, "ru")
+                .footer_view()
+                .as_ref()
+                .map(|footer| (footer, Some("505"))),
+            false,
+        )
+        .expect("enabled customized footer");
         let customized_json = serde_json::to_string(&customized).unwrap();
         assert!(customized_json.contains("Локальный хостинг"));
         assert!(customized_json.contains("https://foxter.net"));
 
         locales.set_override("ru", "footer.enabled", "0".into());
-        let disabled = build_message("Menu", None, None, true, &locales, "ru", false)
-            .expect("message without footer");
+        let disabled = build_message(
+            "Menu",
+            None,
+            None,
+            Renderer::new(&locales, "ru")
+                .footer_view()
+                .as_ref()
+                .map(|footer| (footer, Some("505"))),
+            false,
+        )
+        .expect("message without footer");
         assert_eq!(
             block_types(&serde_json::to_value(disabled).unwrap()),
             ["paragraph"]
         );
-        let english = build_message("Menu", None, None, true, &locales, "en", false)
-            .expect("english footer remains enabled");
+        let english = build_message(
+            "Menu",
+            None,
+            None,
+            Renderer::new(&locales, "en")
+                .footer_view()
+                .as_ref()
+                .map(|footer| (footer, Some("505"))),
+            false,
+        )
+        .expect("english footer remains enabled");
         let english_json = serde_json::to_string(&english).unwrap();
         assert!(english_json.contains("Foxter"));
         assert!(!english_json.contains("Локальный хостинг"));
@@ -496,30 +516,35 @@ mod tests {
         assert!(!valid_link("https://"));
 
         let locales = locales();
-        assert!(
-            build_message("Raw & ampersand", None, None, false, &locales, "en", false).is_none()
-        );
+        assert!(build_message("Raw & ampersand", None, None, None, false).is_none());
         locales.set_override(
             "en",
             "footer.hosting_name",
             "<a href=\"https://inner.example\">Foxter</a>".into(),
         );
         assert!(
-            build_message("Menu", None, None, true, &locales, "en", false).is_none(),
+            build_message(
+                "Menu",
+                None,
+                None,
+                Renderer::new(&locales, "en")
+                    .footer_view()
+                    .as_ref()
+                    .map(|footer| (footer, Some("505"))),
+                false
+            )
+            .is_none(),
             "a link name containing an anchor must use the safe classic fallback"
         );
     }
 
     #[test]
     fn expandable_quotation_and_icon_fallback_are_serialized() {
-        let locales = locales();
         let quotation = build_message(
             "<blockquote expandable>Details</blockquote>",
             None,
             None,
-            false,
-            &locales,
-            "en",
+            None,
             false,
         )
         .expect("quotation");
@@ -530,8 +555,8 @@ mod tests {
         let markup = InlineKeyboardMarkup::new(vec![vec![
             button("Category", "rd.cat.1").icon_custom_emoji_id("303"),
         ]]);
-        let plain = build_message("Menu", Some(&markup), None, false, &locales, "en", false)
-            .expect("plain icon fallback");
+        let plain =
+            build_message("Menu", Some(&markup), None, None, false).expect("plain icon fallback");
         let json = serde_json::to_string(&plain).unwrap();
         assert!(!json.contains("custom_emoji"));
         assert!(!json.contains("303"));

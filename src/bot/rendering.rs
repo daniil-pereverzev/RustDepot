@@ -92,11 +92,17 @@ impl<'a> Renderer<'a> {
 
     pub fn main_menu(&self, settings: &SettingsView) -> String {
         let name = escape_html(&settings.bot_name);
-        let mut text = self.tf("menu.welcome", &[("name", &name)]);
+        let mut text = if settings.menu_title_enabled {
+            self.tf("menu.welcome", &[("name", &name)])
+        } else {
+            String::new()
+        };
         if self.locales.text(self.locale, "menu.greeting_enabled") == "1" {
             let description = self.t("menu.default_description");
             if !description.trim().is_empty() {
-                text.push_str("\n\n");
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
                 if rich::validate_formatting(&description) {
                     // Admin-approved subset: tags are whitelisted, entities
                     // and HTTP(S) links are validated by the rich parser.
@@ -422,6 +428,7 @@ impl<'a> Renderer<'a> {
         text.push_str(&self.tf("admin.set_locale", &[("value", &settings.default_locale)]));
         for (key, enabled) in [
             ("admin.set_rich_menu", settings.rich_menu_enabled),
+            ("admin.set_menu_title", settings.menu_title_enabled),
             ("admin.set_branding", settings.branding_enabled),
         ] {
             let value = self.t(if enabled {

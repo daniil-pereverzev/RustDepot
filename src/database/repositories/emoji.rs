@@ -15,6 +15,16 @@ pub struct NewEmoji {
 pub struct EmojiRepo;
 
 impl EmojiRepo {
+    /// Keep previously assigned IDs and labels addressable after a pack refresh.
+    /// Only stickers in the new response get a current position.
+    pub async fn retire_positions(conn: &mut SqliteConnection, set_name: &str) -> Result<()> {
+        sqlx::query("UPDATE custom_emoji SET position = -1 WHERE set_name = ?1 COLLATE NOCASE")
+            .bind(set_name)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
     /// Insert imported emoji idempotently (keyed by `custom_emoji_id`).
     pub async fn upsert_many(
         conn: &mut SqliteConnection,
@@ -28,7 +38,7 @@ impl EmojiRepo {
                  VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT (custom_emoji_id) DO UPDATE SET \
                      set_name = excluded.set_name, \
-                     fallback_emoji = excluded.fallback_emoji",
+                     fallback_emoji = excluded.fallback_emoji, position = excluded.position",
             )
             .bind(&item.custom_emoji_id)
             .bind(set_name)
@@ -44,7 +54,7 @@ impl EmojiRepo {
 
     pub async fn list(conn: &mut SqliteConnection) -> Result<Vec<CustomEmoji>> {
         Ok(sqlx::query_as::<_, CustomEmoji>(
-            "SELECT * FROM custom_emoji ORDER BY set_name, position, custom_emoji_id",
+            "SELECT * FROM custom_emoji ORDER BY set_name, position < 0, position, custom_emoji_id",
         )
         .fetch_all(&mut *conn)
         .await?)
@@ -55,7 +65,7 @@ impl EmojiRepo {
         set_name: &str,
     ) -> Result<Vec<CustomEmoji>> {
         Ok(sqlx::query_as::<_, CustomEmoji>(
-            "SELECT * FROM custom_emoji WHERE set_name = ?1 ORDER BY position, custom_emoji_id",
+            "SELECT * FROM custom_emoji WHERE set_name = ?1 COLLATE NOCASE AND position >= 0 ORDER BY position, custom_emoji_id",
         )
         .bind(set_name)
         .fetch_all(&mut *conn)

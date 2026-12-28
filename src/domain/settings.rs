@@ -20,6 +20,8 @@ pub mod keys {
     pub const SECTIONS: &str = "sections";
     /// Use Telegram Rich Messages for user-facing navigation when available.
     pub const RICH_MENU_ENABLED: &str = "rich_menu_enabled";
+    /// Show the bot name below the main-menu banner.
+    pub const MENU_TITLE_ENABLED: &str = "menu_title_enabled";
     /// Use the bundled standard banners when no admin banner overrides them.
     pub const BRANDING_ENABLED: &str = "branding_enabled";
 }
@@ -30,7 +32,11 @@ pub const MAX_PAGE_SIZE: i64 = 50;
 
 /// Boolean settings exposed as admin toggles. Greeting/footer content and
 /// enablement are localized separately through `services::localization`.
-pub const TOGGLE_KEYS: [&str; 2] = [keys::RICH_MENU_ENABLED, keys::BRANDING_ENABLED];
+pub const TOGGLE_KEYS: [&str; 3] = [
+    keys::RICH_MENU_ENABLED,
+    keys::BRANDING_ENABLED,
+    keys::MENU_TITLE_ENABLED,
+];
 
 /// Default values applied by the idempotent seed at startup.
 pub fn defaults() -> Vec<(&'static str, String)> {
@@ -46,6 +52,7 @@ pub fn defaults() -> Vec<(&'static str, String)> {
             keys::SECTIONS,
             r#"{"search":true,"latest":true,"language":true}"#.to_string(),
         ),
+        (keys::MENU_TITLE_ENABLED, "0".to_string()),
         (keys::RICH_MENU_ENABLED, "1".to_string()),
         (keys::BRANDING_ENABLED, "1".to_string()),
     ]

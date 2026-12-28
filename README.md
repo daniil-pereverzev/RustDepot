@@ -35,11 +35,13 @@
 
 Telegram delivers the files. SQLite keeps the catalog, settings and file references on your server. The bot uses outbound HTTPS only. You can run it without a domain or an open inbound port.
 
+On startup, RustDepot uses **IconsEmoji_JABA** from the emoji registry or fetches it from Telegram if needed. Known categories receive matching logos, and interface controls use the same pack. Manual icons and explicit clears take priority. If the pack is unavailable, the bot uses Unicode fallbacks. Admins can also import it through the emoji registry.
+
 ## Rich menu, branding, and languages
 
-The main menu supports Telegram Rich Messages: an embedded PromptDepot banner, localized greeting, two-column category buttons with custom emoji, built-in rich button rows, and a real footer block with clickable hosting/developer/project links. Navigation edits the same rich message, including banner changes. Standard category artwork is embedded in the executable, so prebuilt binaries do not need an `assets` directory.
+The main menu supports Telegram Rich Messages: an embedded PromptDepot banner, localized greeting, two-column category buttons with custom emoji, built-in rich button rows, and centered sponsor and developer credits with clickable names. Navigation edits the same rich message, including banner changes. Standard category artwork is embedded in the executable, so prebuilt binaries do not need an `assets` directory.
 
-Greetings and footers are configured independently for **English, Українська, and Русский** in `/admin` → **Settings** → **Localization**, with preview, enable/disable, and confirmed restore-default actions. Rich messages and standard branding can also be disabled globally. Unsupported clients or rejected rich requests use the established classic interface automatically.
+Greetings and footers are configured independently for **English, Українська, and Русский** in `/admin` → **Settings** → **Localization**, with preview, enable/disable, and confirmed restore-default actions. Settings also control the main-menu title (hidden by default), Rich Messages and standard banners. The rich footer uses centered text with clickable credits. Classic Telegram messages display both linked lines with standard left alignment. Unsupported clients or rejected rich requests use the established classic interface automatically.
 
 Rich blocks require **Telegram Bot API 10.2+** and rich buttons **10.3+**. Mock HTTP tests verify request serialization and fallback, but actual client rendering still requires a manual check with a real bot token and a supporting Telegram client; no live-client compatibility is claimed here.
 

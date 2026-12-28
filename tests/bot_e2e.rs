@@ -30,7 +30,11 @@ async fn start_creates_user_and_shows_main_menu() {
     let bodies = t.bodies_for("sendMessage").await;
     assert_eq!(bodies.len(), 1, "one sendMessage request");
     let body = &bodies[0];
-    assert!(body.contains("RustDepot"), "menu shows bot name: {body}");
+    assert!(
+        body.contains("Project sponsor"),
+        "menu shows the credits: {body}"
+    );
+    assert!(!body.contains("<b>RustDepot</b>"));
     assert!(body.contains("inline_keyboard"), "menu has keyboard");
 }
 

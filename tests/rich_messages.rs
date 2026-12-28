@@ -6,11 +6,82 @@ mod common;
 use common::*;
 use rustdepot::bot::branding;
 use rustdepot::bot::navigation::{self, Target, View};
+use rustdepot::bot::rendering::Renderer;
 use rustdepot::bot::states::DialogState;
 use rustdepot::database::repositories::categories::CategoryRepo;
 use rustdepot::database::repositories::settings::SettingsRepo;
 use rustdepot::localization::Locales;
 use rustdepot::services::{self, localization as localization_service};
+
+#[tokio::test]
+async fn design_pack_bootstrap_uses_telegram_order_and_reuses_registry() {
+    let t = setup_bot().await;
+    t.mock_telegram_error_once("editMessageText", "Bad Request: CUSTOM_EMOJI_INVALID")
+        .await;
+    mount_classic(&t, message_result()).await;
+    let pack = services::emoji::DESIGN_PACK;
+    let stickers: Vec<_> = (1..=200)
+        .map(|position| {
+            serde_json::json!({
+                "type": "custom_emoji",
+                "file_id": format!("file-{position}"),
+                "file_unique_id": format!("unique-{position}"),
+                "width": 100, "height": 100, "is_video": false, "is_animated": false,
+                "custom_emoji_id": (8000 + position).to_string(), "emoji": "⚡"
+            })
+        })
+        .collect();
+    t.mock_method("getStickerSet", serde_json::json!({
+        "name": pack, "title": "Design pack", "sticker_type": "custom_emoji", "stickers": stickers
+    })).await;
+    for _ in 0..2 {
+        rustdepot::bot::emoji::initialize(&t.app, &t.bot)
+            .await
+            .unwrap();
+    }
+    assert_eq!(t.bodies_for("getStickerSet").await.len(), 1);
+    assert!(
+        services::settings::view(&t.db.pool)
+            .await
+            .unwrap()
+            .emoji_pack
+            .is_none()
+    );
+
+    let mut dispatcher = t.dispatcher();
+    t.feed(&mut dispatcher, &text_update(USER_ID, "/start"))
+        .await;
+    let sent = t.bodies_for("sendMessage").await;
+    assert_eq!(sent.len(), 1);
+    for id in ["8034", "8039", "8168", "8158"] {
+        assert!(
+            sent[0].contains(&format!("\"icon_custom_emoji_id\":\"{id}\"")),
+            "{sent:?}"
+        );
+    }
+    assert!(
+        sent[0].contains("tg-emoji") && sent[0].contains("8005"),
+        "{sent:?}"
+    );
+    assert!(!sent[0].contains("📁 ChatGPT"), "{sent:?}");
+
+    let footer = Renderer::new(&t.app.locales, "en").footer_view();
+    navigation::show(
+        &t.app,
+        &t.bot,
+        USER_ID,
+        Target::EditText(1),
+        View::text("Credits".into(), None).with_footer(footer),
+    )
+    .await
+    .unwrap();
+    let edits = t.bodies_for("editMessageText").await;
+    assert_eq!(edits.len(), 2, "{edits:?}");
+    assert!(edits[0].contains("tg-emoji"));
+    assert!(!edits[1].contains("tg-emoji"));
+    assert!(edits[1].contains("⚡ Project sponsor"));
+    assert!(edits[1].contains("https://t.me/Zil6n"));
+}
 
 async fn mount_classic(t: &TestBot, edit_result: serde_json::Value) {
     t.mock_method("answerCallbackQuery", serde_json::json!(true))
@@ -67,9 +138,9 @@ async fn rich_main_menu_and_language_change_use_rich_send_and_edit() {
     assert!(sent[0].contains("rich_message"));
     assert!(sent[0].contains("blocks"));
     assert!(sent[0].contains("rd.cat."));
-    assert!(sent[0].contains("footer"));
+    assert!(sent[0].contains("pullquote"));
     assert!(sent[0].contains("https://foxter.net"));
-    assert!(sent[0].contains("Your library of jailbreak prompts"));
+    assert!(sent[0].contains("prompts, jailbreaks and system instructions"));
     assert!(t.bodies_for("sendMessage").await.is_empty());
 
     // Both updates carry a real MessageRichMessage payload. Deserialization
@@ -86,7 +157,7 @@ async fn rich_main_menu_and_language_change_use_rich_send_and_edit() {
     let last = edits.last().expect("language result edit");
     assert!(last.contains("RU CUSTOM GREETING"), "{last}");
     assert!(last.contains("RU FOOTER"), "{last}");
-    assert!(!last.contains("Your library of jailbreak prompts"));
+    assert!(!last.contains("prompts, jailbreaks and system instructions"));
     assert_eq!(
         t.bodies_for("sendRichMessage").await.len(),
         1,
@@ -183,7 +254,7 @@ async fn rich_api_failure_falls_back_once_and_disables_rich_for_the_process() {
     assert_eq!(t.bodies_for("sendRichMessage").await.len(), 1);
     let classic = t.bodies_for("sendMessage").await;
     assert_eq!(classic.len(), 1, "the same view is retried as classic");
-    assert!(classic[0].contains("RustDepot"));
+    assert!(classic[0].contains("Foxter"));
 
     t.feed(&mut d, &callback_update(USER_ID, "rd.latest.0"))
         .await;
@@ -277,7 +348,7 @@ async fn admin_localization_edit_preview_authorization_and_reset_work() {
 }
 
 #[tokio::test]
-async fn admin_global_rich_and_branding_toggles_persist() {
+async fn admin_global_rich_branding_and_title_toggles_persist() {
     let t = setup_bot().await;
     t.mock_common().await;
     let mut d = t.dispatcher();
@@ -316,6 +387,15 @@ async fn admin_global_rich_and_branding_toggles_persist() {
             .await
             .unwrap()
             .branding_enabled
+    );
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_toggle.title"))
+        .await;
+    assert!(
+        services::settings::view(&t.db.pool)
+            .await
+            .unwrap()
+            .menu_title_enabled
     );
 }
 
@@ -497,7 +577,7 @@ async fn flood_backoff_does_not_block_a_different_bundled_asset() {
             &bot,
             USER_ID,
             Target::New,
-            View::user_asset(branding::main_menu_asset(), "Menu".into(), None, "en"),
+            View::user_asset(branding::main_menu_asset(), "Menu".into(), None),
         )
         .await
     });
@@ -524,7 +604,6 @@ async fn flood_backoff_does_not_block_a_different_bundled_asset() {
                 branding::for_category("Claude").unwrap(),
                 "Menu".into(),
                 None,
-                "en",
             ),
         )
         .await

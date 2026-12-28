@@ -19,6 +19,7 @@ pub struct SettingsView {
     pub emoji_pack: Option<String>,
     pub sections: Sections,
     pub rich_menu_enabled: bool,
+    pub menu_title_enabled: bool,
     pub branding_enabled: bool,
 }
 
@@ -49,6 +50,7 @@ pub async fn view(pool: &SqlitePool) -> Result<SettingsView> {
         emoji_pack,
         sections: Sections::from_json(&get(keys::SECTIONS).unwrap_or_default()),
         rich_menu_enabled: enabled(keys::RICH_MENU_ENABLED),
+        menu_title_enabled: enabled(keys::MENU_TITLE_ENABLED),
         branding_enabled: enabled(keys::BRANDING_ENABLED),
     })
 }

@@ -2,11 +2,12 @@
 //! The telegram `getStickerSet` call itself happens in the bot layer (it needs
 //! a `Bot`); this service persists and assigns the results.
 
-use sqlx::{Acquire, SqlitePool};
+use sqlx::SqlitePool;
 
+use crate::database::repositories::categories::CategoryRepo;
 use crate::database::repositories::emoji::{EmojiRepo, NewEmoji};
-use crate::domain::CustomEmoji;
 use crate::domain::settings::keys;
+use crate::domain::{Category, CustomEmoji};
 use crate::error::{AppError, Result};
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<CustomEmoji>> {
@@ -14,9 +15,89 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<CustomEmoji>> {
     EmojiRepo::list(&mut conn).await
 }
 
-pub async fn list_by_set(pool: &SqlitePool, set_name: &str) -> Result<Vec<CustomEmoji>> {
-    let mut conn = pool.acquire().await?;
-    EmojiRepo::list_by_set(&mut conn, set_name).await
+pub const DESIGN_PACK: &str = "IconsEmoji_JABA";
+pub const DESIGN_PACK_SIZE: usize = 200;
+
+#[derive(Clone, Copy)]
+pub enum DesignIcon {
+    Sponsor = 5,
+    Telegram = 24,
+    ChatGpt = 34,
+    Gemini = 35,
+    Grok = 37,
+    Midjourney = 38,
+    Claude = 39,
+    Perplexity = 40,
+    Confirm = 146,
+    Cancel = 147,
+    Information = 156,
+    Language = 158,
+    Settings = 161,
+    Warning = 165,
+    Categories = 166,
+    Latest = 168,
+    Back = 178,
+    Next = 179,
+}
+
+impl DesignIcon {
+    pub fn id(self, icons: &[String]) -> Option<&str> {
+        icons.get(self as usize - 1).map(String::as_str)
+    }
+}
+
+pub(super) async fn design_icons(conn: &mut sqlx::SqliteConnection) -> Result<Vec<String>> {
+    let items = EmojiRepo::list_by_set(conn, DESIGN_PACK).await?;
+    // Refuse ambiguous positions from older imports. A fresh import repairs them.
+    if items.len() < DESIGN_PACK_SIZE
+        || items
+            .iter()
+            .enumerate()
+            .any(|(index, item)| item.position != index as i64 || !valid_id(&item.custom_emoji_id))
+    {
+        return Ok(Vec::new());
+    }
+    Ok(items.into_iter().map(|item| item.custom_emoji_id).collect())
+}
+
+pub async fn initialize_design_icons(pool: &SqlitePool) -> Result<Vec<String>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let icons = apply_design_defaults(&mut tx).await?;
+    tx.commit().await?;
+    Ok(icons)
+}
+
+async fn apply_design_defaults(conn: &mut sqlx::SqliteConnection) -> Result<Vec<String>> {
+    let icons = design_icons(conn).await?;
+    if !icons.is_empty() {
+        for category in CategoryRepo::list_all(conn).await? {
+            apply_category_default(conn, &icons, &category).await?;
+        }
+    }
+    Ok(icons)
+}
+
+pub(super) async fn apply_category_default(
+    conn: &mut sqlx::SqliteConnection,
+    icons: &[String],
+    category: &Category,
+) -> Result<()> {
+    use DesignIcon::*;
+    let icon = match category.name.to_ascii_lowercase().as_str() {
+        "chatgpt" => Some(ChatGpt),
+        "gemini" => Some(Gemini),
+        "grok" => Some(Grok),
+        "midjourney" => Some(Midjourney),
+        "claude" => Some(Claude),
+        "perplexity" => Some(Perplexity),
+        "telegram" => Some(Telegram),
+        _ => None,
+    };
+    let id = icon.and_then(|icon| icon.id(icons));
+    if category.icon_emoji_id.as_deref() == id {
+        return Ok(());
+    }
+    CategoryRepo::apply_default_icon(conn, category.id, id).await
 }
 
 /// Persist emoji imported from a sticker set and remember the active pack.
@@ -26,31 +107,68 @@ pub async fn import(
     set_name: &str,
     items: Vec<NewEmoji>,
 ) -> Result<usize> {
+    let count = persist_pack(pool, set_name, &items, true).await?;
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "emoji.import",
+        set_name.trim(),
+        "ok",
+        &format!("{count} emoji"),
+    )
+    .await;
+    Ok(count)
+}
+
+/// Register the bundled design's public pack without changing the active pack
+/// chosen by an admin.
+pub async fn import_design_pack(pool: &SqlitePool, items: Vec<NewEmoji>) -> Result<()> {
+    persist_pack(pool, DESIGN_PACK, &items, false).await?;
+    Ok(())
+}
+
+async fn persist_pack(
+    pool: &SqlitePool,
+    set_name: &str,
+    items: &[NewEmoji],
+    activate: bool,
+) -> Result<usize> {
     if items.is_empty() {
         return Err(AppError::validation(
             "the sticker set contains no custom emoji",
         ));
     }
+    let ids: std::collections::HashSet<_> =
+        items.iter().map(|item| &item.custom_emoji_id).collect();
+    if ids.len() != items.len() || ids.iter().any(|id| !valid_id(id)) {
+        return Err(AppError::validation("invalid or duplicate custom emoji id"));
+    }
     let set_name = set_name.trim();
     if set_name.is_empty() || set_name.chars().count() > 100 {
         return Err(AppError::validation("invalid sticker set name"));
     }
-    let mut conn = pool.acquire().await?;
-    let mut tx = conn.begin().await?;
-    let count = EmojiRepo::upsert_many(&mut tx, set_name, &items).await?;
-    crate::database::repositories::settings::SettingsRepo::set(&mut tx, keys::EMOJI_PACK, set_name)
+    let is_design = set_name.eq_ignore_ascii_case(DESIGN_PACK);
+    if is_design && items.len() < DESIGN_PACK_SIZE {
+        return Err(AppError::validation("the default emoji pack is incomplete"));
+    }
+    let mut tx = pool.begin().await?;
+    let set_name = if is_design { DESIGN_PACK } else { set_name };
+    if is_design {
+        EmojiRepo::retire_positions(&mut tx, set_name).await?;
+    }
+    let count = EmojiRepo::upsert_many(&mut tx, set_name, items).await?;
+    if activate {
+        crate::database::repositories::settings::SettingsRepo::set(
+            &mut tx,
+            keys::EMOJI_PACK,
+            set_name,
+        )
         .await?;
+    }
+    if is_design {
+        apply_design_defaults(&mut tx).await?;
+    }
     tx.commit().await?;
-    drop(conn);
-    crate::services::audit::log_lossy(
-        pool,
-        actor_id,
-        "emoji.import",
-        set_name,
-        "ok",
-        &format!("{count} emoji"),
-    )
-    .await;
     Ok(count)
 }
 
@@ -63,10 +181,7 @@ pub async fn import(
 /// are left untouched (a later pack import updates their set name).
 pub async fn register_sent(pool: &SqlitePool, actor_id: i64, custom_emoji_id: &str) -> Result<()> {
     // Custom emoji ids are numeric strings; reject anything else up front.
-    if custom_emoji_id.is_empty()
-        || custom_emoji_id.len() > 32
-        || !custom_emoji_id.chars().all(|c| c.is_ascii_digit())
-    {
+    if !valid_id(custom_emoji_id) {
         return Err(AppError::validation("invalid custom emoji id"));
     }
     let mut conn = pool.acquire().await?;
@@ -93,6 +208,10 @@ pub async fn register_sent(pool: &SqlitePool, actor_id: i64, custom_emoji_id: &s
     )
     .await;
     Ok(())
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 pub async fn set_label(
