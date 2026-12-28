@@ -287,6 +287,12 @@ pub struct ParsedMeta {
     pub version: Option<String>,
 }
 
+/// Unicode-aware case-insensitive comparison for user content (Cyrillic
+/// names included). `eq_ignore_ascii_case` is NOT sufficient for names.
+pub fn eq_ignore_case(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 impl ParsedMeta {
     /// All category-like names (categories + providers + models), deduped
     /// case-insensitively, in stable order.
@@ -302,10 +308,7 @@ impl ParsedMeta {
             if trimmed.is_empty() {
                 continue;
             }
-            if !out
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-            {
+            if !out.iter().any(|existing| eq_ignore_case(existing, trimmed)) {
                 out.push(trimmed.to_string());
             }
         }
