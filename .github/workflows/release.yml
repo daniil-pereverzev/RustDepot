@@ -48,10 +48,16 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+      - name: Build release binary (GLIBC 2.28)
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET"
+        run: cargo zigbuild --release --locked --target "${TARGET}.2.28"
       - name: Check maximum required GLIBC version
         env:
           TARGET: ${{ matrix.target }}
@@ -61,9 +67,9 @@ jobs:
           MAX_GLIBC=$(readelf -V "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -V | tail -n 1 || true)
           echo "Maximum required GLIBC version: ${MAX_GLIBC:-none}"
           if [ -n "$MAX_GLIBC" ]; then
-            HIGHEST=$(printf '%s\n2.35\n' "$MAX_GLIBC" | sort -V | tail -n 1)
-            if [ "$HIGHEST" != "2.35" ]; then
-              echo "ERROR: binary requires GLIBC_${MAX_GLIBC}, which exceeds the 2.35 compatibility baseline." >&2
+            HIGHEST=$(printf '%s\n2.28\n' "$MAX_GLIBC" | sort -V | tail -n 1)
+            if [ "$HIGHEST" != "2.28" ]; then
+              echo "ERROR: binary requires GLIBC_${MAX_GLIBC}, which exceeds the 2.28 compatibility baseline (ghcr.io/pterodactyl/yolks:debian)." >&2
               exit 1
             fi
           fi

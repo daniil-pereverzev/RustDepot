@@ -5,7 +5,7 @@
     },
     "name": "RustDepot",
     "author": "136249885+daniil-pereverzev@users.noreply.github.com",
-    "description": "Self-hosted Telegram file catalog bot (Rust) using long polling; no inbound ports required. Target panel: Pterodactyl 1.x. Installs ready glibc (>=2.35) Linux binaries from GitHub Releases and updates them only at server start (AUTO_UPDATE/APP_VERSION).",
+    "description": "Self-hosted Telegram file catalog bot (Rust) using long polling; no inbound ports required. Target panel: Pterodactyl 1.x. Installs ready glibc (>=2.28) Linux binaries from GitHub Releases and updates them only at server start (AUTO_UPDATE/APP_VERSION).",
     "features": null,
     "docker_images": {
         "Debian 12 (Bookworm) — recommended": "ghcr.io/pterodactyl/yolks:debian"

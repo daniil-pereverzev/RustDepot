@@ -2,7 +2,7 @@
 
 RustDepot is a self-hosted Telegram file catalog bot written in Rust. It uses Telegram **long polling**, so it needs outbound HTTPS access only: no inbound application port, domain, or HTTPS server is required.
 
-The release binary is glibc-linked (`GLIBC >= 2.35`, built on `ubuntu-22.04` / `ubuntu-22.04-arm` so it runs on Debian 12+, Ubuntu 22.04+, and newer). TLS is provided by rustls/aws-lc-rs and SQLite is bundled into the binary. Release CI checks the maximum required GLIBC symbol version and smoke-tests both architectures inside `ghcr.io/pterodactyl/yolks:debian`. **Alpine/musl images are not compatible.** The egg offers the official Debian Yolks runtime image, which includes Bash for the one-line startup command and glibc for the release binary.
+The release binary is glibc-linked (`GLIBC >= 2.28`, built via `cargo-zigbuild` targeting `${TARGET}.2.28` so it runs on Debian 10+ including `ghcr.io/pterodactyl/yolks:debian`, Debian 12+, Ubuntu 22.04+, and newer). TLS is provided by rustls/aws-lc-rs and SQLite is bundled into the binary. Release CI checks the maximum required GLIBC symbol version (`<= 2.28`) and smoke-tests both architectures inside `ghcr.io/pterodactyl/yolks:debian`. **Alpine/musl images are not compatible.** The egg offers the official Debian Yolks runtime image, which includes Bash for the one-line startup command and glibc for the release binary.
 
 ## References consulted and licenses
 
