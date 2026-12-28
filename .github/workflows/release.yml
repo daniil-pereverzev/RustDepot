@@ -140,3 +140,4 @@ jobs:
             release/rustdepot-x86_64-unknown-linux-gnu.tar.gz.sha256
             release/rustdepot-aarch64-unknown-linux-gnu.tar.gz
             release/rustdepot-aarch64-unknown-linux-gnu.tar.gz.sha256
+            deploy/pterodactyl/egg.json

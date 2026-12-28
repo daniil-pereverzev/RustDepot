@@ -141,10 +141,16 @@ if [ ! -f "$START_SCRIPT_SOURCE" ]; then
     printf 'ERROR: start.sh is missing at %s.\n' "$START_SCRIPT_SOURCE" >&2
     exit 1
 fi
-install -m 0755 "$START_SCRIPT_SOURCE" "${INSTALL_DIR}/start.sh"
+cp -f -- "$START_SCRIPT_SOURCE" "${TMP_DIR}/start.sh"
+if [ ! -s "${TMP_DIR}/start.sh" ]; then
+    printf 'ERROR: start.sh is empty at %s.\n' "$START_SCRIPT_SOURCE" >&2
+    exit 1
+fi
+chmod 0755 "${TMP_DIR}/start.sh"
+mv -f "${TMP_DIR}/start.sh" "${INSTALL_DIR}/start.sh"
 
 # Pterodactyl install containers persist /mnt/server, while the runtime uses
-# /home/container. When requested, copy only these two files to that spool.
+# /home/container. When requested, copy only these three files to that spool.
 # Refuse any spool location that is DATA_DIR or inside DATA_DIR.
 if [ -n "$PANEL_SPOOL" ] && [ -d "$PANEL_SPOOL" ]; then
     PANEL_SPOOL_ABS="$(realpath -m -- "$PANEL_SPOOL")"
@@ -163,7 +169,7 @@ if [ -n "$PANEL_SPOOL" ] && [ -d "$PANEL_SPOOL" ]; then
         cp -f -- "${INSTALL_DIR}/rustdepot" "${PANEL_TMP_DIR}/rustdepot"
         cp -f -- "${INSTALL_DIR}/.rustdepot-version" "${PANEL_TMP_DIR}/.rustdepot-version"
         cp -f -- "${INSTALL_DIR}/start.sh" "${PANEL_TMP_DIR}/start.sh"
-        chmod +x "${PANEL_TMP_DIR}/rustdepot"
+        chmod 0755 "${PANEL_TMP_DIR}/rustdepot" "${PANEL_TMP_DIR}/start.sh"
         mv -f -- "${PANEL_TMP_DIR}/rustdepot" "${PANEL_SPOOL_ABS}/rustdepot"
         mv -f -- "${PANEL_TMP_DIR}/.rustdepot-version" "${PANEL_SPOOL_ABS}/.rustdepot-version"
         mv -f -- "${PANEL_TMP_DIR}/start.sh" "${PANEL_SPOOL_ABS}/start.sh"

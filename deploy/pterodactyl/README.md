@@ -48,7 +48,7 @@ docker run --rm --entrypoint bash ghcr.io/pterodactyl/yolks:debian \
 
 ### Panel install and runtime paths
 
-Pterodactyl Wings runs the installation script in a temporary install container while the runtime working directory is `/home/container`. The Egg installer writes the Base64-embedded, synchronized `start.sh` to `/mnt/server`, installs `rustdepot`, `start.sh`, and `.rustdepot-version` under `/home/container`, then stages all three files in the `/mnt/server` spool when it exists.
+Pterodactyl Wings runs the installation script in a temporary install container while the runtime working directory is `/home/container`. After validating `DATA_DIR`/`PANEL_SPOOL` and verifying the release SHA-256, the Egg installer decodes the Base64-embedded, synchronized `start.sh` into a temp directory, atomically installs `rustdepot`, `.rustdepot-version`, and `start.sh` under `/home/container`, and then atomically stages all three files into the `/mnt/server` spool when it exists.
 - It refuses to use `DATA_DIR`, or a directory inside `DATA_DIR`, as either an installation workspace or panel spool. It never deletes or copies the data directory.
 
 This dual-path behavior still requires verification on the target panel version; see **Not yet verified** below.
