@@ -1416,3 +1416,120 @@ async fn module_manual_run_requires_running_module() {
     let err = module.start_run(1).unwrap_err();
     assert!(matches!(err, AppError::Conflict(_)));
 }
+
+#[tokio::test]
+async fn ai_mode_provider_error_fails_item_with_recorded_reason() {
+    let fx = Fixture::new(vec![message(1, "raw text")]).await;
+    *fx.ai.response.lock().unwrap() = Some(Err(AiError::Request("provider unreachable".into())));
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+
+    let summary = fx.run().await;
+    assert_eq!(summary.counters.failed, 1);
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Failed);
+    assert!(item.error.contains("ai:"), "error recorded: {}", item.error);
+    assert_eq!(fx.material_count().await, 0);
+}
+
+#[tokio::test]
+async fn auto_mode_keeps_working_when_ai_fails() {
+    // Template finds title+description but no category names (incomplete),
+    // so Auto would call AI; the AI fails and the template result must
+    // still be imported through the source's fallback category.
+    let post = "Название: Fallback Title\nОписание: Fallback description text";
+    let fx = Fixture::new(vec![message(1, post)]).await;
+    *fx.ai.response.lock().unwrap() = Some(Err(AiError::RateLimited));
+    fx.set_mode(ParserMode::Auto, true).await;
+    fx.enable_ai_instance().await;
+    // Configure a fallback category.
+    {
+        let mut conn = fx.db.conn().await;
+        let categories =
+            rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+                .await
+                .expect("categories");
+        let source = SourceRepo::require(&mut conn, fx.source_id)
+            .await
+            .expect("source");
+        SourceRepo::update_settings(
+            &mut conn,
+            fx.source_id,
+            &SourceSettings {
+                parser_mode: ParserMode::Auto,
+                schedule: ScheduleValue::Manual,
+                enabled: true,
+                allow_ai: true,
+                fallback_category_id: Some(categories[0].id),
+            },
+        )
+        .await
+        .expect("settings");
+        let _ = source;
+    }
+
+    let summary = fx.run().await;
+    assert_eq!(fx.ai.calls.load(Ordering::SeqCst), 1, "AI was tried");
+    assert_eq!(
+        summary.counters.imported, 1,
+        "template result imported despite AI failure: {summary:?}"
+    );
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Imported);
+}
+
+#[tokio::test]
+async fn disabled_module_spawns_no_background_tasks() {
+    let db = setup().await;
+    let manager = rustdepot::modules::registry::build(db.pool.clone(), &db.config);
+    let ctx = rustdepot::modules::ModuleContext {
+        pool: db.pool.clone(),
+        config: std::sync::Arc::new(db.config.clone()),
+        bot: telers::Bot::new("123456:test-token"),
+    };
+
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let before = metrics.num_alive_tasks();
+    // Disabled by default: start_all must not spawn anything.
+    manager.start_all(&ctx).await;
+    let after_disabled = metrics.num_alive_tasks();
+    assert_eq!(
+        before, after_disabled,
+        "no tasks may spawn for a disabled module ({before} -> {after_disabled})"
+    );
+
+    // Enabled: exactly the scheduler task appears.
+    rustdepot::services::settings::set_module_enabled(&db.pool, "importer", true)
+        .await
+        .unwrap();
+    manager.start_all(&ctx).await;
+    let after_enabled = metrics.num_alive_tasks();
+    assert!(
+        after_enabled > after_disabled,
+        "enabled module runs its scheduler ({after_disabled} -> {after_enabled})"
+    );
+
+    // Disabled again: the scheduler task is gone. (Other unrelated runtime
+    // tasks may finish on their own between measurements, so assert the
+    // module's own task count dropped rather than an exact total.)
+    manager.stop_all().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after_stop = metrics.num_alive_tasks();
+    assert!(
+        after_stop < after_enabled,
+        "stop releases the module scheduler ({after_enabled} -> {after_stop})"
+    );
+    let statuses = manager.statuses().await;
+    let importer = statuses
+        .iter()
+        .find(|s| s.descriptor.id == "importer")
+        .expect("importer status");
+    assert!(
+        importer
+            .diagnostics
+            .iter()
+            .any(|(k, v)| k == "importer.diag.scheduler" && v == "stopped"),
+        "module reports no scheduler after stop: {:?}",
+        importer.diagnostics
+    );
+}
