@@ -150,6 +150,61 @@ impl SourceRepo {
         Ok(())
     }
 
+    /// Atomic single-column updates: concurrent admin actions on different
+    /// settings can never overwrite each other (no read-modify-write).
+    pub async fn set_parser_mode(conn: &mut SqliteConnection, id: i64, mode: &str) -> Result<()> {
+        sqlx::query("UPDATE import_sources SET parser_mode = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(id)
+            .bind(mode)
+            .bind(now_unix())
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_schedule(
+        conn: &mut SqliteConnection,
+        id: i64,
+        kind: &str,
+        value: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE import_sources SET schedule_kind = ?2, schedule_value = ?3, updated_at = ?4 \
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(value)
+        .bind(now_unix())
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Toggle `enabled` in SQL and return the new value.
+    pub async fn toggle_enabled(conn: &mut SqliteConnection, id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "UPDATE import_sources SET enabled = NOT enabled, updated_at = ?2 WHERE id = ?1 \
+             RETURNING enabled",
+        )
+        .bind(id)
+        .bind(now_unix())
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
+    /// Toggle `allow_ai` in SQL and return the new value.
+    pub async fn toggle_allow_ai(conn: &mut SqliteConnection, id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "UPDATE import_sources SET allow_ai = NOT allow_ai, updated_at = ?2 WHERE id = ?1 \
+             RETURNING allow_ai",
+        )
+        .bind(id)
+        .bind(now_unix())
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
     pub async fn delete(conn: &mut SqliteConnection, id: i64) -> Result<()> {
         sqlx::query("DELETE FROM import_sources WHERE id = ?1")
             .bind(id)
@@ -164,6 +219,10 @@ pub struct ItemRepo;
 /// Input for recording one processed attachment of an item.
 #[derive(Debug, Clone)]
 pub struct NewItemFile<'a> {
+    /// Source message the attachment belonged to (album members included).
+    pub source_message_id: i64,
+    /// Attachment position within that message.
+    pub attachment_index: i64,
     pub file_name: Option<&'a str>,
     pub mime_type: Option<&'a str>,
     pub size_bytes: Option<i64>,
@@ -171,6 +230,10 @@ pub struct NewItemFile<'a> {
     pub kind: &'a str,
     /// `ok` or `rejected:<reason>`.
     pub safety: &'a str,
+    /// Bot-scoped references after a successful re-upload; stored eagerly so
+    /// a retry after a crash reuses them instead of uploading duplicates.
+    pub file_id: Option<&'a str>,
+    pub file_unique_id: Option<&'a str>,
 }
 
 impl ItemRepo {
@@ -301,10 +364,11 @@ impl ItemRepo {
     }
 
     /// Reset a failed/skipped item to pending for an explicit admin retry.
+    /// Attempts are cleared so the retry gets the full attempt budget.
     pub async fn reset_to_pending(conn: &mut SqliteConnection, item_id: i64) -> Result<()> {
         sqlx::query(
-            "UPDATE import_items SET status = 'pending', error = '', processed_at = NULL \
-             WHERE id = ?1",
+            "UPDATE import_items SET status = 'pending', error = '', attempts = 0, \
+             processed_at = NULL WHERE id = ?1",
         )
         .bind(item_id)
         .execute(&mut *conn)
@@ -428,23 +492,41 @@ impl ItemRepo {
         .await?)
     }
 
-    pub async fn add_file(
+    /// Insert or update the processing record of one attachment, keyed by
+    /// (item, source message, attachment index). Written eagerly (outside the
+    /// group transaction) so a crash between upload and group commit leaves
+    /// the uploaded `file_id` available for reuse on retry.
+    pub async fn upsert_file(
         conn: &mut SqliteConnection,
         item_id: i64,
         file: NewItemFile<'_>,
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO import_item_files \
-             (item_id, file_name, mime_type, size_bytes, sha256, kind, safety, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (item_id, source_message_id, attachment_index, file_name, mime_type, size_bytes, \
+              sha256, kind, safety, file_id, file_unique_id, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT (item_id, source_message_id, attachment_index) DO UPDATE SET \
+                 file_name = excluded.file_name, \
+                 mime_type = excluded.mime_type, \
+                 size_bytes = excluded.size_bytes, \
+                 sha256 = excluded.sha256, \
+                 kind = excluded.kind, \
+                 safety = excluded.safety, \
+                 file_id = excluded.file_id, \
+                 file_unique_id = excluded.file_unique_id",
         )
         .bind(item_id)
+        .bind(file.source_message_id)
+        .bind(file.attachment_index)
         .bind(file.file_name)
         .bind(file.mime_type)
         .bind(file.size_bytes)
         .bind(file.sha256)
         .bind(file.kind)
         .bind(file.safety)
+        .bind(file.file_id)
+        .bind(file.file_unique_id)
         .bind(now_unix())
         .execute(&mut *conn)
         .await?;
@@ -684,16 +766,24 @@ impl RunRepo {
         .await?)
     }
 
-    /// Whether a run of this source is currently marked running (overlap
-    /// guard at the database level, in addition to the in-process registry).
-    pub async fn has_running(conn: &mut SqliteConnection, source_id: i64) -> Result<bool> {
-        Ok(sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM import_runs WHERE source_id = ?1 AND status = 'running'",
+    /// Crash/panic cleanup: runs still marked running for one source whose
+    /// in-process task has ended are marked failed. Safe because the run
+    /// registry guarantees no other run of the same source exists then.
+    pub async fn fail_running_for_source(
+        conn: &mut SqliteConnection,
+        source_id: i64,
+        error: &str,
+    ) -> Result<u64> {
+        Ok(sqlx::query(
+            "UPDATE import_runs SET status = 'failed', finished_at = ?1, error = ?2 \
+             WHERE source_id = ?3 AND status = 'running'",
         )
+        .bind(now_unix())
+        .bind(error)
         .bind(source_id)
-        .fetch_one(&mut *conn)
+        .execute(&mut *conn)
         .await?
-            > 0)
+        .rows_affected())
     }
 }
 

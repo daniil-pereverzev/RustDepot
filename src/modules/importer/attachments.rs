@@ -25,7 +25,9 @@ use crate::modules::importer::sources::SourceAttachment;
 
 /// Default processing limits (overridable per instance via settings).
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
-pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+/// Attachment cap per imported group (one group = one catalog material,
+/// which allows at most 10 files).
+pub const MAX_ATTACHMENTS_PER_GROUP: usize = 10;
 pub const MAX_TEXT_EXTRACT_BYTES: usize = 64 * 1024;
 pub const MAX_TOTAL_TEXT_BYTES: usize = 256 * 1024;
 
@@ -49,7 +51,7 @@ impl Default for AttachmentLimits {
     fn default() -> Self {
         Self {
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-            max_attachments: MAX_ATTACHMENTS_PER_MESSAGE,
+            max_attachments: MAX_ATTACHMENTS_PER_GROUP,
             max_text_extract_bytes: MAX_TEXT_EXTRACT_BYTES,
             max_total_text_bytes: MAX_TOTAL_TEXT_BYTES,
         }
@@ -168,32 +170,57 @@ pub fn inspect_attachment(
 }
 
 /// Extract UTF-8 text from a TXT/MD attachment, capped at
-/// `max_text_extract_bytes`. Invalid UTF-8 is rejected (no lossy guessing).
+/// `max_text_extract_bytes`. Invalid UTF-8 inside the extracted window is
+/// rejected (no lossy guessing, no silent truncation of corrupt content);
+/// the only accepted truncation is a multi-byte char split by the cap itself.
 fn extract_text(bytes: &[u8], limits: &AttachmentLimits) -> AttachmentVerdict {
-    let capped = &bytes[..bytes.len().min(limits.max_text_extract_bytes)];
+    let cap = limits.max_text_extract_bytes.min(bytes.len());
+    let capped = &bytes[..cap];
     match std::str::from_utf8(capped) {
-        Ok(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                AttachmentVerdict::AcceptText(String::new())
-            } else {
-                AttachmentVerdict::AcceptText(trimmed.to_string())
+        Ok(text) => accept_text(text),
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            // An invalid sequence starting well before the cap end means the
+            // content itself is corrupt: reject rather than truncate silently.
+            if valid_up_to + 3 < capped.len() {
+                return AttachmentVerdict::Reject("invalid_text_encoding");
             }
+            // Only a multi-byte char split by the cap itself may be truncated.
+            if bytes.len() > cap
+                && let Some(width) = utf8_char_width(bytes[valid_up_to])
+            {
+                let end = valid_up_to + width;
+                if width > 1
+                    && end > cap
+                    && end <= bytes.len()
+                    && std::str::from_utf8(&bytes[valid_up_to..end]).is_ok()
+                {
+                    let text = std::str::from_utf8(&bytes[..valid_up_to]).unwrap_or("");
+                    return accept_text(text);
+                }
+            }
+            AttachmentVerdict::Reject("invalid_text_encoding")
         }
-        Err(_) => {
-            // The cap may have split a multi-byte char; retry with the
-            // largest valid prefix before declaring invalid encoding.
-            let mut end = capped.len();
-            while end > 0 && std::str::from_utf8(&capped[..end]).is_err() {
-                end -= 1;
-            }
-            if end == 0 {
-                AttachmentVerdict::Reject("invalid_text_encoding")
-            } else {
-                let text = std::str::from_utf8(&capped[..end]).unwrap_or("").trim();
-                AttachmentVerdict::AcceptText(text.to_string())
-            }
-        }
+    }
+}
+
+/// UTF-8 char width from its lead byte (`None` for invalid lead bytes).
+fn utf8_char_width(lead: u8) -> Option<usize> {
+    match lead {
+        0x00..=0x7F => Some(1),
+        0xC2..=0xDF => Some(2),
+        0xE0..=0xEF => Some(3),
+        0xF0..=0xF4 => Some(4),
+        _ => None,
+    }
+}
+
+fn accept_text(text: &str) -> AttachmentVerdict {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        AttachmentVerdict::AcceptText(String::new())
+    } else {
+        AttachmentVerdict::AcceptText(trimmed.to_string())
     }
 }
 
@@ -377,6 +404,37 @@ mod tests {
         );
         assert!(processed.is_rejected());
         assert_eq!(processed.safety_str(), "rejected:invalid_text_encoding");
+    }
+
+    #[test]
+    fn text_extraction_rejects_corrupt_content_instead_of_truncating() {
+        // Invalid byte in the MIDDLE of the content must not silently
+        // truncate the text to the valid prefix.
+        let mut bytes = b"Nazvanie: Test".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b"\nOpisanie: Text");
+        let processed = inspect_attachment(&meta("bad.txt", "text/plain"), &bytes, &limits());
+        assert!(processed.is_rejected());
+        assert_eq!(processed.safety_str(), "rejected:invalid_text_encoding");
+        // Invalid byte at the very end (no cap involved) is also rejected.
+        let processed = inspect_attachment(&meta("bad.txt", "text/plain"), b"abc\xff", &limits());
+        assert!(processed.is_rejected());
+    }
+
+    #[test]
+    fn text_extraction_truncates_only_cap_split_char() {
+        let mut limits = limits();
+        limits.max_text_extract_bytes = 8;
+        // 3-byte chars: cap 8 splits the third char (bytes 6..9).
+        let text = "€€€€";
+        let processed = inspect_attachment(&meta("a.txt", "text/plain"), text.as_bytes(), &limits);
+        assert_eq!(processed.extracted_text(), Some("€€"));
+        // A genuinely invalid lead byte at the cap boundary is NOT a split char.
+        let mut bytes = b"abc".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b"defgh");
+        let processed = inspect_attachment(&meta("a.txt", "text/plain"), &bytes, &limits);
+        assert!(processed.is_rejected());
     }
 
     #[test]

@@ -349,6 +349,241 @@ pub async fn get_source(pool: &SqlitePool, source_id: i64) -> Result<ImportSourc
     SourceRepo::require(&mut conn, source_id).await
 }
 
+// ----- paged reads for the admin screens (handlers stay thin, AGENTS.md §3)
+//
+// The clamped [`Page`] is computed BEFORE the query so the SQL offset always
+// matches the page actually rendered (callback page numbers are untrusted).
+
+use crate::database::repositories::importer::{ItemRepo, RunRepo};
+use crate::domain::importer::{ImportItem, ImportRun, ItemStatus, ParserMode, ScheduleValue};
+use crate::services::catalog::Page;
+
+/// One page of sources plus the clamped page descriptor.
+pub async fn list_sources_page(
+    pool: &SqlitePool,
+    page_number: u32,
+    per_page: i64,
+) -> Result<(Vec<ImportSource>, Page)> {
+    let mut conn = pool.acquire().await?;
+    let total = SourceRepo::count(&mut conn).await?;
+    let page = Page::new(page_number, per_page, total);
+    let sources = SourceRepo::list_page(&mut conn, page.per_page, page.offset()).await?;
+    Ok((sources, page))
+}
+
+/// One page of run history of a source plus the clamped page descriptor.
+pub async fn list_runs_page(
+    pool: &SqlitePool,
+    source_id: i64,
+    page_number: u32,
+    per_page: i64,
+) -> Result<(Vec<ImportRun>, Page)> {
+    let mut conn = pool.acquire().await?;
+    let total = RunRepo::count(&mut conn, Some(source_id)).await?;
+    let page = Page::new(page_number, per_page, total);
+    let runs =
+        RunRepo::list_recent(&mut conn, Some(source_id), page.per_page, page.offset()).await?;
+    Ok((runs, page))
+}
+
+/// One page of imported items of a source plus the clamped page descriptor.
+pub async fn list_imported_items_page(
+    pool: &SqlitePool,
+    source_id: i64,
+    page_number: u32,
+    per_page: i64,
+) -> Result<(Vec<ImportItem>, Page)> {
+    let mut conn = pool.acquire().await?;
+    let total = ItemRepo::count_by_status(&mut conn, Some(source_id), ItemStatus::Imported).await?;
+    let page = Page::new(page_number, per_page, total);
+    let items = ItemRepo::list_by_status(
+        &mut conn,
+        Some(source_id),
+        ItemStatus::Imported,
+        page.per_page,
+        page.offset(),
+    )
+    .await?;
+    Ok((items, page))
+}
+
+/// One page of items with notes/errors of a source plus the clamped page.
+pub async fn list_note_items_page(
+    pool: &SqlitePool,
+    source_id: i64,
+    page_number: u32,
+    per_page: i64,
+) -> Result<(Vec<ImportItem>, Page)> {
+    let mut conn = pool.acquire().await?;
+    let total = ItemRepo::count_with_notes(&mut conn, Some(source_id)).await?;
+    let page = Page::new(page_number, per_page, total);
+    let items =
+        ItemRepo::list_with_notes(&mut conn, Some(source_id), page.per_page, page.offset()).await?;
+    Ok((items, page))
+}
+
+/// Aggregate counters for the admin stats screen.
+#[derive(Debug, Clone, Copy)]
+pub struct ImporterStats {
+    pub sources: i64,
+    pub runs: i64,
+    pub pending: i64,
+    pub imported: i64,
+    pub skipped: i64,
+    pub failed: i64,
+}
+
+pub async fn stats_snapshot(pool: &SqlitePool) -> Result<ImporterStats> {
+    let mut conn = pool.acquire().await?;
+    let sources = SourceRepo::count(&mut conn).await?;
+    let runs = RunRepo::count(&mut conn, None).await?;
+    let pending = ItemRepo::count_by_status(&mut conn, None, ItemStatus::Pending).await?;
+    let imported = ItemRepo::count_by_status(&mut conn, None, ItemStatus::Imported).await?;
+    let skipped = ItemRepo::count_by_status(&mut conn, None, ItemStatus::Skipped).await?;
+    let failed = ItemRepo::count_by_status(&mut conn, None, ItemStatus::Failed).await?;
+    Ok(ImporterStats {
+        sources,
+        runs,
+        pending,
+        imported,
+        skipped,
+        failed,
+    })
+}
+
+// ----- atomic single-setting mutations (no read-modify-write races) -----
+
+/// Set the parser mode of a source. Owner-only.
+pub async fn set_source_parser_mode(
+    pool: &SqlitePool,
+    actor_id: i64,
+    source_id: i64,
+    mode: ParserMode,
+) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    SourceRepo::require(&mut conn, source_id).await?;
+    SourceRepo::set_parser_mode(&mut conn, source_id, mode.as_str()).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.source_mode",
+        &source_id.to_string(),
+        mode.as_str(),
+        "",
+    )
+    .await;
+    Ok(())
+}
+
+/// Set the schedule of a source. Owner-only. The value was validated by
+/// `ScheduleValue::parse` before this is called.
+pub async fn set_source_schedule(
+    pool: &SqlitePool,
+    actor_id: i64,
+    source_id: i64,
+    schedule: ScheduleValue,
+) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let kind = match schedule {
+        ScheduleValue::Manual => "manual",
+        ScheduleValue::Interval(_) => "interval",
+        ScheduleValue::Daily(_) => "daily",
+    };
+    let mut conn = pool.acquire().await?;
+    SourceRepo::require(&mut conn, source_id).await?;
+    SourceRepo::set_schedule(&mut conn, source_id, kind, &schedule.raw_value()).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.source_schedule",
+        &source_id.to_string(),
+        "ok",
+        "",
+    )
+    .await;
+    Ok(())
+}
+
+/// Toggle `enabled` of a source atomically; returns the new value. Owner-only.
+pub async fn toggle_source_enabled(
+    pool: &SqlitePool,
+    actor_id: i64,
+    source_id: i64,
+) -> Result<bool> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    SourceRepo::require(&mut conn, source_id).await?;
+    let enabled = SourceRepo::toggle_enabled(&mut conn, source_id).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.source_enabled",
+        &source_id.to_string(),
+        if enabled { "on" } else { "off" },
+        "",
+    )
+    .await;
+    Ok(enabled)
+}
+
+/// Toggle `allow_ai` of a source atomically; returns the new value. Owner-only
+/// (AI consent is an external-provider decision).
+pub async fn toggle_source_allow_ai(
+    pool: &SqlitePool,
+    actor_id: i64,
+    source_id: i64,
+) -> Result<bool> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    SourceRepo::require(&mut conn, source_id).await?;
+    let allow_ai = SourceRepo::toggle_allow_ai(&mut conn, source_id).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.source_allow_ai",
+        &source_id.to_string(),
+        if allow_ai { "on" } else { "off" },
+        "",
+    )
+    .await;
+    Ok(allow_ai)
+}
+
+/// Reset one item to pending so the next run reprocesses it (explicit admin
+/// retry). Owner-only. Works for failed/skipped items and for imported items
+/// whose material was deleted (material_id NULL); a live imported material is
+/// never touched — delete it first if a re-import is intended.
+pub async fn retry_item(pool: &SqlitePool, actor_id: i64, item_id: i64) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    let item = ItemRepo::require(&mut conn, item_id).await?;
+    if item.status() == ItemStatus::Imported && item.material_id.is_some() {
+        return Err(AppError::conflict(
+            "item is imported and linked to a live material; delete the material first",
+        ));
+    }
+    if item.status() == ItemStatus::Pending {
+        return Err(AppError::conflict("item is already pending"));
+    }
+    ItemRepo::reset_to_pending(&mut conn, item_id).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.item_retry",
+        &item_id.to_string(),
+        "ok",
+        "",
+    )
+    .await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

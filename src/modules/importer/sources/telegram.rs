@@ -26,14 +26,24 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::modules::importer::sources::session::{FileSession, session_path};
 use crate::modules::importer::sources::{
-    AccountInfo, FetchRequest, ImportSource, SourceAttachment, SourceChat, SourceError,
+    AccountInfo, FetchBatch, FetchRequest, ImportSource, SourceAttachment, SourceChat, SourceError,
     SourceFuture, SourceMessage, SourceTopic,
 };
 
-/// Forum "General" topic id (messages without an explicit topic).
-pub const GENERAL_TOPIC_ID: i64 = 1;
+/// Forum "General" topic id and topic matching live in the shared sources
+/// module (single system); re-exported here for existing call sites.
+pub use crate::modules::importer::sources::{GENERAL_TOPIC_ID, topic_matches};
+
 /// Avatar download cap for the admin UI.
 const MAX_AVATAR_BYTES: u64 = 64 * 1024;
+/// Cap on dialogs materialized by one `list_chats` call; the admin picker
+/// paginates locally, so a huge account cannot grow this without bound.
+const MAX_DIALOGS_LISTED: usize = 500;
+/// Raw history messages scanned per fetch call at most. A sparse topic
+/// filter must not turn one fetch into an unbounded history walk; the
+/// pipeline calls again from `max_scanned_id` until `has_more` is false.
+const RAW_SCAN_MULTIPLIER: usize = 10;
+const RAW_SCAN_MIN: usize = 100;
 
 /// The Telegram MTProto source bound to one user session.
 pub struct TelegramSource {
@@ -152,19 +162,6 @@ fn group_is_forum(group: &grammers_client::peer::Group) -> bool {
     matches!(&group.raw, tl::enums::Chat::Channel(channel) if channel.forum)
 }
 
-/// Whether a message belongs to the requested topic.
-/// `None` topic means the whole chat; [`GENERAL_TOPIC_ID`] collects messages
-/// without an explicit topic.
-pub fn topic_matches(message_topic: Option<i64>, requested: Option<i64>) -> bool {
-    match requested {
-        None => true,
-        Some(requested) => match message_topic {
-            Some(actual) => actual == requested,
-            None => requested == GENERAL_TOPIC_ID,
-        },
-    }
-}
-
 /// Map a grammers message to the source format.
 fn map_message(message: &grammers_client::message::Message) -> SourceMessage {
     let topic_id = message.reply_header().and_then(|header| match header {
@@ -278,6 +275,9 @@ impl ImportSource for TelegramSource {
                     // Avatars are fetched on demand via `chat_avatar`.
                     avatar: None,
                 });
+                if out.len() >= MAX_DIALOGS_LISTED {
+                    break;
+                }
             }
             Ok(out)
         })
@@ -368,7 +368,7 @@ impl ImportSource for TelegramSource {
     fn check_access<'a>(
         &'a self,
         chat_id: i64,
-        _topic_id: Option<i64>,
+        topic_id: Option<i64>,
         cancel: &'a CancellationToken,
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
@@ -376,11 +376,46 @@ impl ImportSource for TelegramSource {
                 return Err(SourceError::Cancelled);
             }
             let peer_ref = self.peer_ref(chat_id).await?;
-            self.client
+            let peer = self
+                .client
                 .resolve_peer(peer_ref)
                 .await
                 .map_err(map_invocation_error)?;
-            Ok(())
+            let Some(topic_id) = topic_id else {
+                return Ok(());
+            };
+            // A topic id is only meaningful for forums; verify the topic
+            // still exists so a deleted topic fails loudly instead of
+            // silently importing nothing forever.
+            let is_forum = match &peer {
+                Peer::Group(group) => group_is_forum(group),
+                Peer::Channel(channel) => channel.raw.forum,
+                _ => false,
+            };
+            if !is_forum {
+                return Err(SourceError::NotFound);
+            }
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            let result = self
+                .client
+                .invoke(&tl::functions::messages::GetForumTopicsById {
+                    peer: peer_ref.into(),
+                    topics: vec![topic_id as i32],
+                })
+                .await
+                .map_err(map_invocation_error)?;
+            let tl::enums::messages::ForumTopics::Topics(topics) = result;
+            let exists = topics.topics.iter().any(|topic| match topic {
+                tl::enums::ForumTopic::Topic(topic) => i64::from(topic.id) == topic_id,
+                _ => false,
+            });
+            if exists {
+                Ok(())
+            } else {
+                Err(SourceError::NotFound)
+            }
         })
     }
 
@@ -388,30 +423,51 @@ impl ImportSource for TelegramSource {
         &'a self,
         request: FetchRequest,
         cancel: &'a CancellationToken,
-    ) -> SourceFuture<'a, Vec<SourceMessage>> {
+    ) -> SourceFuture<'a, FetchBatch> {
         Box::pin(async move {
             let peer_ref = self.peer_ref(request.chat_id).await?;
+            // NB: `iter_messages` has no server-side topic filter; raw
+            // history is scanned and filtered locally. The raw scan is
+            // capped independently of `request.limit` (which bounds only
+            // MATCHING messages) so a short matching result never looks
+            // like end-of-history.
+            let raw_cap = (request.limit * RAW_SCAN_MULTIPLIER).max(RAW_SCAN_MIN);
             let mut iter = self
                 .client
                 .iter_messages(peer_ref)
                 .offset_id(request.after_id as i32)
-                .reverse(true)
-                .limit(request.limit);
+                .reverse(true);
             let mut out = Vec::new();
+            let mut max_scanned_id = request.after_id;
+            let mut scanned: usize = 0;
+            let mut has_more = false;
             while let Some(message) = iter.next().await.map_err(map_invocation_error)? {
                 if cancel.is_cancelled() {
                     return Err(SourceError::Cancelled);
                 }
+                scanned += 1;
                 let mapped = map_message(&message);
-                if !topic_matches(mapped.topic_id, request.topic_id) {
-                    continue;
+                max_scanned_id = max_scanned_id.max(mapped.id);
+                // Collect FIRST, then apply the raw cap: the boundary message
+                // must not be scanned past without being returned (it would
+                // never be fetched again).
+                if topic_matches(mapped.topic_id, request.topic_id) {
+                    out.push(mapped);
+                    if out.len() >= request.limit {
+                        has_more = true;
+                        break;
+                    }
                 }
-                out.push(mapped);
-                if out.len() >= request.limit {
+                if scanned >= raw_cap {
+                    has_more = true;
                     break;
                 }
             }
-            Ok(out)
+            Ok(FetchBatch {
+                messages: out,
+                max_scanned_id,
+                has_more,
+            })
         })
     }
 

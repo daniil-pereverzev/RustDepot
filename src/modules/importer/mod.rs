@@ -353,11 +353,15 @@ impl Module for ImporterModule {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            if let Some(runtime) = runtime {
-                // 1. No new scheduled runs.
+            if let Some(mut runtime) = runtime {
+                // 1. No new scheduled runs: cancel, abort and WAIT for the
+                //    scheduler task to actually terminate, so no scheduled
+                //    start can land after stop_all has drained the registry.
                 runtime.scheduler_cancel.cancel();
                 runtime.scheduler_handle.abort();
-                // 2. Cancel in-flight runs (grace, then abort).
+                let _ = (&mut runtime.scheduler_handle).await;
+                // 2. Cancel in-flight runs (grace, then abort; stop_all waits
+                //    for each task's actual termination).
                 let stopped = runtime.controller.stop_all().await;
                 if stopped > 0 {
                     tracing::info!(stopped, "importer runs cancelled by module stop");

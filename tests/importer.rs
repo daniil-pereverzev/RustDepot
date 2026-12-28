@@ -285,30 +285,38 @@ async fn item_files_record_safety_verdicts() {
         .await
         .expect("item");
 
-    ItemRepo::add_file(
+    ItemRepo::upsert_file(
         &mut conn,
         item.id,
         rustdepot::database::repositories::importer::NewItemFile {
+            source_message_id: 1,
+            attachment_index: 0,
             file_name: Some("notes.txt"),
             mime_type: Some("text/plain"),
             size_bytes: Some(123),
             sha256: &"ab".repeat(32),
             kind: "document",
             safety: "ok",
+            file_id: None,
+            file_unique_id: None,
         },
     )
     .await
     .expect("file ok");
-    ItemRepo::add_file(
+    ItemRepo::upsert_file(
         &mut conn,
         item.id,
         rustdepot::database::repositories::importer::NewItemFile {
+            source_message_id: 1,
+            attachment_index: 1,
             file_name: Some("evil.zip"),
             mime_type: Some("application/zip"),
             size_bytes: Some(456),
             sha256: &"cd".repeat(32),
             kind: "document",
             safety: "rejected:zip_slip",
+            file_id: None,
+            file_unique_id: None,
         },
     )
     .await
@@ -427,4 +435,69 @@ async fn schedule_kind_mapping_is_stable() {
     assert_eq!(ScheduleKind::from_db("daily"), ScheduleKind::Daily);
     assert_eq!(ScheduleKind::from_db("manual"), ScheduleKind::Manual);
     assert_eq!(ScheduleKind::from_db("?"), ScheduleKind::Manual);
+}
+
+/// C6: the explicit admin retry resets an item to pending with a fresh
+/// attempt budget; live imported materials are never touched.
+#[tokio::test]
+async fn retry_item_resets_attempts_and_guards_live_materials() {
+    let db = setup().await;
+    let mut conn = db.conn().await;
+    let source = SourceRepo::create(&mut conn, new_source(-100800, None))
+        .await
+        .expect("source");
+    let (item, _) = ItemRepo::get_or_create_pending(&mut conn, source.id, 1, 0, "sha")
+        .await
+        .expect("item");
+    for _ in 0..3 {
+        ItemRepo::set_failed(&mut conn, item.id, "boom", "sha")
+            .await
+            .expect("fail");
+    }
+    let failed = ItemRepo::require(&mut conn, item.id).await.expect("item");
+    assert_eq!(failed.status(), ItemStatus::Failed);
+    assert_eq!(failed.attempts, 3);
+    drop(conn);
+
+    // Non-owner cannot retry.
+    let err = rustdepot::services::importer::retry_item(&db.pool, 999_999, item.id)
+        .await
+        .expect_err("non-owner must be forbidden");
+    assert!(matches!(err, AppError::Forbidden(_)));
+
+    // Owner retry: pending again with a cleared attempt budget.
+    rustdepot::services::importer::retry_item(&db.pool, OWNER_ID, item.id)
+        .await
+        .expect("retry");
+    let mut conn = db.conn().await;
+    let reset = ItemRepo::require(&mut conn, item.id).await.expect("item");
+    assert_eq!(reset.status(), ItemStatus::Pending);
+    assert_eq!(reset.attempts, 0);
+    assert_eq!(reset.error, "");
+
+    // Retrying a pending item is a conflict (nothing to do).
+    let err = rustdepot::services::importer::retry_item(&db.pool, OWNER_ID, item.id)
+        .await
+        .expect_err("pending item");
+    assert!(matches!(err, AppError::Conflict(_)));
+
+    // An imported item whose material was deleted (material_id NULL) CAN be
+    // retried; one linked to a live material cannot.
+    sqlx::query("UPDATE import_items SET status = 'imported', material_id = NULL WHERE id = ?1")
+        .bind(item.id)
+        .execute(&mut *conn)
+        .await
+        .expect("mark imported");
+    drop(conn);
+    rustdepot::services::importer::retry_item(&db.pool, OWNER_ID, item.id)
+        .await
+        .expect("deleted material can be re-imported");
+    let mut conn = db.conn().await;
+    assert_eq!(
+        ItemRepo::require(&mut conn, item.id)
+            .await
+            .expect("item")
+            .status(),
+        ItemStatus::Pending
+    );
 }

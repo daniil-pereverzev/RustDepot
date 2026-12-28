@@ -446,12 +446,19 @@ impl ImportItem {
 pub struct ImportItemFile {
     pub id: i64,
     pub item_id: i64,
+    /// Source message the attachment belonged to (album members included).
+    pub source_message_id: i64,
+    /// Attachment position within that message.
+    pub attachment_index: i64,
     pub file_name: Option<String>,
     pub mime_type: Option<String>,
     pub size_bytes: Option<i64>,
     pub sha256: String,
     pub kind: String,
     pub safety: String,
+    /// Bot-scoped references after a successful re-upload (reuse on retry).
+    pub file_id: Option<String>,
+    pub file_unique_id: Option<String>,
     pub created_at: i64,
 }
 

@@ -20,6 +20,22 @@ use std::pin::Pin;
 
 use tokio_util::sync::CancellationToken;
 
+/// Forum "General" topic id (messages without an explicit topic).
+pub const GENERAL_TOPIC_ID: i64 = 1;
+
+/// Whether a message belongs to the requested topic.
+/// `None` topic means the whole chat; [`GENERAL_TOPIC_ID`] collects messages
+/// without an explicit topic. Shared by source implementations and tests.
+pub fn topic_matches(message_topic: Option<i64>, requested: Option<i64>) -> bool {
+    match requested {
+        None => true,
+        Some(requested) => match message_topic {
+            Some(actual) => actual == requested,
+            None => requested == GENERAL_TOPIC_ID,
+        },
+    }
+}
+
 /// One attachment of a source message (metadata only; bytes come from
 /// [`ImportSource::download`]).
 #[derive(Debug, Clone)]
@@ -75,13 +91,30 @@ pub struct SourceTopic {
     pub title: String,
 }
 
-/// Which messages to fetch: id > `after_id`, ascending, at most `limit`.
+/// Which messages to fetch: id > `after_id`, ascending, at most `limit`
+/// matching messages.
 #[derive(Debug, Clone, Copy)]
 pub struct FetchRequest {
     pub chat_id: i64,
     pub topic_id: Option<i64>,
     pub after_id: i64,
     pub limit: usize,
+}
+
+/// One fetch batch. `has_more` and `max_scanned_id` make the batch boundary
+/// explicit so the pipeline never guesses end-of-history from the number of
+/// *matching* messages (a topic filter can match few of many scanned).
+#[derive(Debug, Clone)]
+pub struct FetchBatch {
+    /// Matching messages, ascending by id.
+    pub messages: Vec<SourceMessage>,
+    /// Highest source message id scanned (matching or not). The next fetch
+    /// must start after this id so scanned non-matching messages are not
+    /// re-read within the run.
+    pub max_scanned_id: i64,
+    /// Whether more history may exist beyond this batch. False only when the
+    /// source is certain history is exhausted.
+    pub has_more: bool,
 }
 
 /// The connected user account (admin session screen).
@@ -156,11 +189,14 @@ pub trait ImportSource: Send + Sync {
     ) -> SourceFuture<'a, ()>;
 
     /// Fetch messages after `after_id` (ascending, bounded by `limit`).
+    /// Implementations must report `max_scanned_id`/`has_more` honestly:
+    /// the pipeline relies on them for end-of-history detection and for
+    /// advancing the scan position past non-matching messages.
     fn fetch_messages<'a>(
         &'a self,
         request: FetchRequest,
         cancel: &'a CancellationToken,
-    ) -> SourceFuture<'a, Vec<SourceMessage>>;
+    ) -> SourceFuture<'a, FetchBatch>;
 
     /// Download one attachment's bytes, bounded by `max_bytes`.
     fn download<'a>(

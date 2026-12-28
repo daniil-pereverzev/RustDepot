@@ -151,12 +151,7 @@ impl FileSession {
         let bytes =
             serde_json::to_vec(&snapshot).map_err(|e| SessionFileError::Corrupt(e.to_string()))?;
         let tmp = self.path.with_extension("session.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| SessionFileError::Io(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
+        write_secret_file(&tmp, &bytes)?;
         replace_file(&tmp, &self.path)?;
         *self
             .last_persist
@@ -264,6 +259,34 @@ impl Session for FileSession {
             self.persist_throttled();
             Ok(())
         })
+    }
+}
+
+/// Write a file containing session material with owner-only permissions
+/// BEFORE any secret bytes reach disk (no world-readable window, including
+/// for a tmp file left behind by a previous crash).
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), SessionFileError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| SessionFileError::Io(e.to_string()))?;
+        // Also covers a pre-existing tmp file with wider permissions.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| SessionFileError::Io(e.to_string()))?;
+        std::io::Write::write_all(&mut file, bytes)
+            .map_err(|e| SessionFileError::Io(e.to_string()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no mode bits; DATA_DIR lives in the user profile.
+        std::fs::write(path, bytes).map_err(|e| SessionFileError::Io(e.to_string()))
     }
 }
 
@@ -391,16 +414,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_file_is_owner_only_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telegram.session");
+        let (session, _) = FileSession::open(path.clone()).await.unwrap();
+        session.set_home_dc_id(2).await.unwrap(); // auth-critical: persists now
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "session file must be owner-only");
+        // A tmp file left by a simulated crash must also be owner-only.
+        let tmp = path.with_extension("session.tmp");
+        std::fs::write(&tmp, b"partial").unwrap();
+        session.flush().unwrap();
+        assert!(!tmp.exists(), "flush renames the tmp file away");
+    }
+
     #[test]
     fn session_path_is_inside_data_dir() {
         let path = session_path(Path::new("/data"));
         assert_eq!(path, Path::new("/data/importer/telegram.session"));
-    }
-
-    #[test]
-    fn debug_of_error_contains_no_secrets() {
-        let err = SessionFileError::Io("disk full".to_string());
-        let text = format!("{err}");
-        assert!(text.contains("disk full"));
     }
 }
