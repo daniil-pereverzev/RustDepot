@@ -53,6 +53,15 @@ async fn authorize_dialog(
     let allowed = match state {
         DialogState::SearchQuery | DialogState::SearchResults => true,
         DialogState::AdminAdd => ctx.user.role.is_owner(),
+        // Importer dialogs manage the dedicated Telegram session and external
+        // providers: owner-only, like the callback actions themselves.
+        DialogState::ImporterChatSearch
+        | DialogState::ImporterScheduleInterval
+        | DialogState::ImporterScheduleDaily
+        | DialogState::ImporterAiModel
+        | DialogState::ImporterAiBudget
+        | DialogState::ImporterAiRequests
+        | DialogState::ImporterAliases => ctx.user.role.is_owner(),
         _ => ctx.user.role.can_manage_content(),
     };
     if allowed {
@@ -70,7 +79,17 @@ async fn authorize_dialog(
     if let Err(err) = services::dialogs::clear(&app.pool, ctx.user.id).await {
         tracing::warn!(%err, "failed to clear denied dialog");
     }
-    let key = if state == DialogState::AdminAdd {
+    let key = if matches!(
+        state,
+        DialogState::AdminAdd
+            | DialogState::ImporterChatSearch
+            | DialogState::ImporterScheduleInterval
+            | DialogState::ImporterScheduleDaily
+            | DialogState::ImporterAiModel
+            | DialogState::ImporterAiBudget
+            | DialogState::ImporterAiRequests
+            | DialogState::ImporterAliases
+    ) {
         "err.owner_only"
     } else {
         "err.not_admin"
@@ -514,6 +533,16 @@ async fn handle_text(
         DialogState::LocalizationEdit => {
             let data: LocalizationEditData = parse_data(data_json)?;
             admin::localization::handle_text(app, bot, ctx, chat_id, data, text).await
+        }
+        #[cfg(feature = "importer")]
+        DialogState::ImporterChatSearch
+        | DialogState::ImporterScheduleInterval
+        | DialogState::ImporterScheduleDaily
+        | DialogState::ImporterAiModel
+        | DialogState::ImporterAiBudget
+        | DialogState::ImporterAiRequests
+        | DialogState::ImporterAliases => {
+            admin::importer::handle_text(app, bot, ctx, chat_id, state, data_json, text).await
         }
         // States that do not accept free text.
         _ => show_use_buttons(app, bot, ctx, chat_id).await,

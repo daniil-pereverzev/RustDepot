@@ -270,6 +270,85 @@ pub async fn record_ai_usage(
     .await
 }
 
+// ----- source management (owner-only writes; reads use repositories) -----
+
+use crate::database::repositories::importer::{NewSource, SourceRepo};
+use crate::domain::importer::{ImportSource, SourceSettings};
+
+/// Create an import source. Owner-only: sources define what the dedicated
+/// Telegram account reads. The chat/topic must be reachable — the handler
+/// verifies access before calling this.
+pub async fn create_source(
+    pool: &SqlitePool,
+    actor_id: i64,
+    new: NewSource<'_>,
+) -> Result<ImportSource> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    let source = SourceRepo::create(&mut conn, new).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.source_create",
+        &source.id.to_string(),
+        "ok",
+        &source.display_name(),
+    )
+    .await;
+    Ok(source)
+}
+
+/// Delete an import source (progress rows cascade). Owner-only.
+pub async fn delete_source(pool: &SqlitePool, actor_id: i64, source_id: i64) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    let source = SourceRepo::require(&mut conn, source_id).await?;
+    SourceRepo::delete(&mut conn, source_id).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.source_delete",
+        &source_id.to_string(),
+        "ok",
+        &source.display_name(),
+    )
+    .await;
+    Ok(())
+}
+
+/// Write the mutable settings of a source as one unit. Owner-only. The
+/// schedule value is validated before anything is stored.
+pub async fn update_source_settings(
+    pool: &SqlitePool,
+    actor_id: i64,
+    source_id: i64,
+    settings: &SourceSettings,
+) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    SourceRepo::require(&mut conn, source_id).await?;
+    SourceRepo::update_settings(&mut conn, source_id, settings).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.source_settings",
+        &source_id.to_string(),
+        "ok",
+        "",
+    )
+    .await;
+    Ok(())
+}
+
+/// Load one source (read helper for handlers).
+pub async fn get_source(pool: &SqlitePool, source_id: i64) -> Result<ImportSource> {
+    let mut conn = pool.acquire().await?;
+    SourceRepo::require(&mut conn, source_id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

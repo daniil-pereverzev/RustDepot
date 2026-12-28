@@ -35,7 +35,16 @@ pub fn message_target(query: &CallbackQuery) -> Option<(i64, Target)> {
 }
 
 /// Owner-only admin actions (everything else `a_*` needs content manager).
-const OWNER_ACTIONS: [&str; 4] = ["a_admins", "a_aadd", "a_adel", "a_adel_yes"];
+/// `a_imp`/`a_mods` (importer, modules) are owner-only because they manage
+/// the dedicated Telegram user session and external AI providers.
+const OWNER_ACTIONS: [&str; 6] = [
+    "a_admins",
+    "a_aadd",
+    "a_adel",
+    "a_adel_yes",
+    "a_imp",
+    "a_mods",
+];
 
 /// THE single callback entry point (AGENTS.md §5.1): parse, rate-limit,
 /// authenticate, answer, dispatch.

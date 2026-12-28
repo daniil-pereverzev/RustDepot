@@ -525,6 +525,28 @@ impl ItemRepo {
         };
         Ok(rows)
     }
+
+    /// Count of items with a non-empty note/error.
+    pub async fn count_with_notes(
+        conn: &mut SqliteConnection,
+        source_id: Option<i64>,
+    ) -> Result<i64> {
+        Ok(match source_id {
+            Some(source_id) => {
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM import_items WHERE source_id = ?1 AND error != ''",
+                )
+                .bind(source_id)
+                .fetch_one(&mut *conn)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar("SELECT COUNT(*) FROM import_items WHERE error != ''")
+                    .fetch_one(&mut *conn)
+                    .await?
+            }
+        })
+    }
 }
 
 pub struct RunRepo;

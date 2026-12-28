@@ -2,6 +2,8 @@
 //! All inline keyboards are built here. Custom emoji icons and colored button
 //! styles are applied only here, with a plain fallback when icons are disabled.
 
+#[cfg(feature = "importer")]
+pub(crate) mod importer;
 mod localization;
 
 use telers::types::{InlineKeyboardButton, InlineKeyboardMarkup};
@@ -406,6 +408,10 @@ impl<'a> Kb<'a> {
         ]);
         if is_owner {
             builder = builder.row([self.plain(self.r.t("admin.admins"), cb("a_admins", &[]))]);
+        }
+        #[cfg(feature = "importer")]
+        if is_owner {
+            builder = builder.row([self.labeled("admin.modules", cb("a_mods", &[]))]);
         }
         builder = builder.row([
             self.labeled("admin.stats", cb("a_stats", &[])),

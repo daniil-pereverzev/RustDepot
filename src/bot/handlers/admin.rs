@@ -1,6 +1,8 @@
 //! Administrative panel handlers: /admin, material wizard, material /
 //! category / status / emoji / admin / settings management, stats, audit log.
 
+#[cfg(feature = "importer")]
+pub(crate) mod importer;
 pub(crate) mod localization;
 
 use telers::errors::HandlerError;
@@ -64,6 +66,45 @@ fn stale() -> AppError {
     AppError::Validation("stale callback".to_string())
 }
 
+/// Modules section: list every registered module with its state, or open the
+/// screen of one module by id. Owner-only (enforced at the entry point).
+#[cfg(feature = "importer")]
+async fn show_modules(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    cb: &Callback,
+    chat_id: i64,
+    target: Target,
+) -> Result<()> {
+    match cb.arg_str(0) {
+        None => {
+            let statuses = app.modules.statuses().await;
+            let r = ctx.renderer();
+            let mut text = r.t("admin.modules_title");
+            if statuses.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&r.t("admin.modules_empty"));
+            }
+            let kb = ctx.kb();
+            navigation::show(
+                app,
+                bot,
+                chat_id,
+                target,
+                View::text(text, Some(kb.admin_modules(&statuses))),
+            )
+            .await
+            .map_err(tg)
+        }
+        Some("importer") => {
+            let root = crate::bot::callback::parse("rd.a_imp").ok_or_else(stale)?;
+            importer::handle_action(bot, ctx, &root, chat_id, target).await
+        }
+        Some(_) => Err(stale()),
+    }
+}
+
 pub async fn show_admin_menu(
     app: &AppState,
     bot: &Bot,
@@ -100,6 +141,14 @@ pub async fn handle_action(
     let actor = ctx.user.id;
     if cb.action == "a_loc" {
         return localization::handle_action(bot, ctx, cb, chat_id, target).await;
+    }
+    #[cfg(feature = "importer")]
+    if cb.action == "a_imp" {
+        return importer::handle_action(bot, ctx, cb, chat_id, target).await;
+    }
+    #[cfg(feature = "importer")]
+    if cb.action == "a_mods" {
+        return show_modules(app, bot, ctx, cb, chat_id, target).await;
     }
     match cb.action.as_str() {
         "a_menu" => show_admin_menu(app, bot, ctx, chat_id, target, None).await,
