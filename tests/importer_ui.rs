@@ -477,3 +477,299 @@ async fn owner_retry_button_resets_failed_item() {
     assert_eq!(item.status().as_str(), "pending");
     assert_eq!(item.attempts, 0);
 }
+
+#[tokio::test]
+async fn schedule_button_formats_value_placeholder() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let source_id = create_source(&t, -100951).await;
+    let mut d = t.dispatcher();
+
+    // Manual schedule: button must not leak `{value}`.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.s.{source_id}")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        !last.contains("{value}"),
+        "unreplaced {{value}} placeholder in source card: {last}"
+    );
+    assert!(
+        last.contains("Schedule: Manual"),
+        "expected formatted schedule button: {last}"
+    );
+
+    // Interval schedule: button must substitute the interval value.
+    rustdepot::services::importer::set_source_schedule(
+        &t.db.pool,
+        OWNER_ID,
+        source_id,
+        ScheduleValue::Interval(600),
+    )
+    .await
+    .unwrap();
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.s.{source_id}")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        !last.contains("{value}"),
+        "unreplaced {{value}} placeholder for interval: {last}"
+    );
+    assert!(
+        last.contains("Schedule: every 600s"),
+        "expected formatted interval schedule button: {last}"
+    );
+}
+
+#[tokio::test]
+async fn run_history_button_opens_run_details() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let source_id = create_source(&t, -100952).await;
+
+    let run_id = {
+        let mut conn = t.db.conn().await;
+        let run = rustdepot::database::repositories::importer::RunRepo::start(
+            &mut conn,
+            source_id,
+            rustdepot::domain::importer::RunTrigger::Manual,
+        )
+        .await
+        .expect("start run");
+        rustdepot::database::repositories::importer::RunRepo::finish(
+            &mut conn,
+            run.id,
+            rustdepot::domain::importer::RunStatus::Cancelled,
+            rustdepot::domain::importer::RunCounters {
+                fetched: 1,
+                imported: 0,
+                skipped: 0,
+                failed: 0,
+            },
+            "paused: <ai_not_consented>",
+        )
+        .await
+        .expect("finish run");
+        run.id
+    };
+
+    let mut d = t.dispatcher();
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.runs.{source_id}.0")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        last.contains(&format!("rd.a_imp.rund.{run_id}")),
+        "run button must link to run details, not rd.noop: {last}"
+    );
+    assert!(
+        !last.contains("rd.noop"),
+        "run history must not use rd.noop: {last}"
+    );
+
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.rund.{run_id}")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        last.contains(&format!("Run #{run_id}")),
+        "detail title: {last}"
+    );
+    assert!(
+        last.contains("paused: &lt;ai_not_consented&gt;"),
+        "detail error must be shown and HTML-escaped: {last}"
+    );
+    assert!(
+        last.contains(&format!("rd.a_imp.runs.{source_id}.0")),
+        "back button returns to source runs list: {last}"
+    );
+}
+
+#[tokio::test]
+async fn owner_storage_chat_screen_set_validate_and_reset() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+
+    // Overview links to the storage chat screen.
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp")).await;
+    let bodies = t.bodies_for("editMessageText").await;
+    assert!(
+        bodies.last().unwrap().contains("rd.a_imp.storage"),
+        "overview shows storage chat button"
+    );
+
+    // Default state shows owner chat and no reset button.
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.storage"))
+        .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(last.contains("owner's private chat"), "default: {last}");
+    assert!(last.contains("rd.a_imp.storset"), "set button: {last}");
+    assert!(
+        !last.contains("rd.a_imp.storclr"),
+        "reset hidden when default"
+    );
+
+    // Invalid input (0 and non-numeric) must not persist.
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.storset"))
+        .await;
+    t.feed(&mut d, &text_update(OWNER_ID, "0")).await;
+    t.feed(&mut d, &text_update(OWNER_ID, "not-a-number")).await;
+    let settings = rustdepot::services::importer::ImporterSettings::load(&t.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(settings.storage_chat_id, None);
+
+    // Valid negative channel/supergroup id persists and shows reset button.
+    t.feed(&mut d, &text_update(OWNER_ID, "-1001234567890"))
+        .await;
+    let settings = rustdepot::services::importer::ImporterSettings::load(&t.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(settings.storage_chat_id, Some(-1001234567890));
+    let bodies = t.bodies_for("sendMessage").await;
+    let last = bodies.last().unwrap();
+    assert!(last.contains("-1001234567890"), "saved id shown: {last}");
+    assert!(last.contains("rd.a_imp.storclr"), "reset button shown");
+
+    // Reset button clears back to None (owner private chat).
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.storclr"))
+        .await;
+    let settings = rustdepot::services::importer::ImporterSettings::load(&t.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(settings.storage_chat_id, None);
+}
+
+#[tokio::test]
+async fn errors_screen_shows_deferred_and_legacy_pending_items() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let source_id = create_source(&t, -100953).await;
+
+    // 1. Deferred item with recorded reason.
+    // 2. Legacy pending item with empty error (v0.4.0 row).
+    {
+        let mut conn = t.db.conn().await;
+        let (deferred, _) =
+            rustdepot::database::repositories::importer::ItemRepo::get_or_create_pending(
+                &mut conn, source_id, 10, 0, "sha1", None,
+            )
+            .await
+            .unwrap();
+        rustdepot::database::repositories::importer::ItemRepo::set_deferred(
+            &mut conn,
+            deferred.id,
+            "deferred:ai_not_consented",
+        )
+        .await
+        .unwrap();
+        rustdepot::database::repositories::importer::ItemRepo::get_or_create_pending(
+            &mut conn, source_id, 11, 0, "sha2", None,
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut d = t.dispatcher();
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.errs.{source_id}.0")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        last.contains("#10") && last.contains("deferred:ai_not_consented"),
+        "deferred item and reason must appear in errors screen: {last}"
+    );
+    assert!(
+        last.contains("#11") && last.contains("pending"),
+        "legacy pending item must appear in errors screen: {last}"
+    );
+}
+
+#[tokio::test]
+async fn owner_rescan_history_resets_cursor_preserving_items() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let source_id = create_source(&t, -100954).await;
+
+    // Advance high-water mark and record an imported item.
+    {
+        let mut conn = t.db.conn().await;
+        rustdepot::database::repositories::importer::SourceRepo::set_progress(
+            &mut conn,
+            source_id,
+            500,
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+        rustdepot::database::repositories::importer::ItemRepo::get_or_create_pending(
+            &mut conn, source_id, 42, 0, "sha42", None,
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut d = t.dispatcher();
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.s.{source_id}")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    assert!(
+        bodies
+            .last()
+            .unwrap()
+            .contains(&format!("rd.a_imp.rescan.{source_id}")),
+        "source card shows rescan button"
+    );
+
+    // Confirmation screen.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.rescan.{source_id}")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    assert!(
+        bodies
+            .last()
+            .unwrap()
+            .contains(&format!("rd.a_imp.rescany.{source_id}")),
+        "confirm button wired to rescany"
+    );
+
+    // Confirm resets last_message_id to 0 while keeping import_items.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.rescany.{source_id}")),
+    )
+    .await;
+    let source = source_row(&t, source_id).await;
+    assert_eq!(source.last_message_id, 0, "cursor reset to 0");
+    let mut conn = t.db.conn().await;
+    let item = rustdepot::database::repositories::importer::ItemRepo::get_by_message(
+        &mut conn, source_id, 42,
+    )
+    .await
+    .unwrap();
+    assert!(item.is_some(), "existing item row preserved for dedup");
+}

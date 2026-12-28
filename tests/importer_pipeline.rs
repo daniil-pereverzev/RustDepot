@@ -2429,3 +2429,68 @@ async fn extracted_text_total_cap_is_enforced() {
         "all five original TXT files are still uploaded and preserved"
     );
 }
+
+#[tokio::test]
+async fn deferred_item_records_reason_on_pending_row() {
+    let fx = Fixture::new(vec![message(
+        1,
+        "Название: AI only\nКатегория: ChatGPT\nОписание: Desc",
+    )])
+    .await;
+    // Switch source to AI mode without enabling AI consent.
+    rustdepot::services::importer::set_source_parser_mode(
+        &fx.db.pool,
+        OWNER_ID,
+        fx.source_id,
+        ParserMode::Ai,
+    )
+    .await
+    .unwrap();
+
+    let summary = fx.run().await;
+    assert_eq!(summary.status, RunStatus::Cancelled);
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Pending);
+    assert_eq!(item.attempts, 0);
+    assert_eq!(
+        item.error, "deferred:ai_not_consented",
+        "pending row must record deferral reason"
+    );
+}
+
+#[tokio::test]
+async fn rescan_after_reset_progress_imports_missed_without_duplicates() {
+    // Initially only message 10 is visible; message 5 arrives in history
+    // behind the high-water mark (models a message previously missed by a
+    // topic filter bug).
+    let fx = Fixture::new(vec![message(
+        10,
+        "Название: Post 10\nКатегория: ChatGPT\nОписание: Ten",
+    )])
+    .await;
+    let first = fx.run().await;
+    assert_eq!(first.counters.imported, 1);
+    assert_eq!(fx.source_row().await.last_message_id, 10);
+
+    // Add message 5 behind the cursor.
+    fx.source.set_messages(vec![
+        message(5, "Название: Post 5\nКатегория: ChatGPT\nОписание: Five"),
+        message(10, "Название: Post 10\nКатегория: ChatGPT\nОписание: Ten"),
+    ]);
+
+    // Without reset: nothing new is fetched.
+    let second = fx.run().await;
+    assert_eq!(second.counters.fetched, 0);
+    assert_eq!(fx.material_count().await, 1);
+
+    // Reset cursor via service (dedup rows preserved).
+    rustdepot::services::importer::reset_source_progress(&fx.db.pool, OWNER_ID, fx.source_id)
+        .await
+        .unwrap();
+    assert_eq!(fx.source_row().await.last_message_id, 0);
+
+    // Rescan imports message 5 and does NOT duplicate message 10.
+    let third = fx.run().await;
+    assert_eq!(third.counters.imported, 1);
+    assert_eq!(fx.material_count().await, 2);
+}

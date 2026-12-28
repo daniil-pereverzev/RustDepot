@@ -164,15 +164,17 @@ fn group_is_forum(group: &grammers_client::peer::Group) -> bool {
 
 /// Forum topic id of a raw TL message.
 ///
-/// Verified against the layer-233 TL schema and grammers 0.12: a message
-/// posted inside a forum topic carries a reply header whose
-/// `reply_to_top_id` is the topic id (the topic root message id); grammers'
-/// `Message::reply_header()` exposes that raw header for both regular and
-/// service messages. Messages of the General topic carry no reply header at
-/// all, and story replies use a different header constructor — both map to
-/// `None`, which the shared [`topic_matches`] convention treats as the
-/// General topic. A pure function of the raw message so the detection rules
-/// are unit-tested against real TL structures.
+/// Verified against the layer-233 TL schema (`messageReplyHeader#ddb5ab75`)
+/// and Telegram's MTProto forum semantics:
+/// - A normal (top-level) message sent directly inside a custom forum topic
+///   sets `forum_topic: true`, `reply_to_msg_id: Some(topic_id)`, and leaves
+///   `reply_to_top_id` as `None`.
+/// - A reply to another message *inside* a custom forum topic sets
+///   `forum_topic: true`, `reply_to_top_id: Some(topic_id)`, and
+///   `reply_to_msg_id: Some(replied_msg_id)`.
+/// - Plain replies in the General topic (`id = 1`) leave `forum_topic: false`
+///   and `reply_to_top_id: None`; messages without a reply header and story
+///   replies also have no explicit topic id and map to `None` (General).
 fn topic_id_of(raw: &tl::enums::Message) -> Option<i64> {
     let reply_to = match raw {
         tl::enums::Message::Message(m) => &m.reply_to,
@@ -181,7 +183,14 @@ fn topic_id_of(raw: &tl::enums::Message) -> Option<i64> {
     };
     match reply_to {
         Some(tl::enums::MessageReplyHeader::Header(header)) => {
-            header.reply_to_top_id.map(i64::from)
+            if header.forum_topic {
+                header
+                    .reply_to_top_id
+                    .or(header.reply_to_msg_id)
+                    .map(i64::from)
+            } else {
+                header.reply_to_top_id.map(i64::from)
+            }
         }
         // Story replies and header-less messages have no forum topic.
         _ => None,
@@ -648,10 +657,14 @@ mod tests {
         tl::enums::Peer::User(tl::types::PeerUser { user_id: 1 })
     }
 
-    fn reply_header(top_id: Option<i32>, msg_id: Option<i32>) -> tl::enums::MessageReplyHeader {
+    fn reply_header(
+        forum_topic: bool,
+        top_id: Option<i32>,
+        msg_id: Option<i32>,
+    ) -> tl::enums::MessageReplyHeader {
         tl::enums::MessageReplyHeader::Header(tl::types::MessageReplyHeader {
             reply_to_scheduled: false,
-            forum_topic: top_id.is_some(),
+            forum_topic,
             quote: false,
             reply_to_ephemeral: false,
             reply_to_msg_id: msg_id,
@@ -726,17 +739,32 @@ mod tests {
     }
 
     #[test]
-    fn topic_id_comes_only_from_the_reply_top_id() {
-        // A reply inside forum topic 5: reply_to_msg_id is the replied
-        // message, reply_to_top_id is the topic — only the latter counts.
-        let raw = raw_message(Some(reply_header(Some(5), Some(3))), false);
+    fn topic_id_handles_real_mtproto_forum_reply_headers() {
+        // Real Telegram MTProto: a top-level message posted directly in
+        // forum topic 5 sets forum_topic = true, reply_to_msg_id = Some(5),
+        // and reply_to_top_id = None.
+        let raw = raw_message(Some(reply_header(true, None, Some(5))), false);
+        assert_eq!(topic_id_of(&raw), Some(5));
+        assert!(topic_matches(topic_id_of(&raw), Some(5)));
+
+        // A reply to message 42 inside forum topic 5 sets forum_topic = true,
+        // reply_to_top_id = Some(5), reply_to_msg_id = Some(42): top id wins.
+        let raw = raw_message(Some(reply_header(true, Some(5), Some(42))), false);
         assert_eq!(topic_id_of(&raw), Some(5));
 
-        // A plain reply (no topic): top id absent -> General topic.
-        let raw = raw_message(Some(reply_header(None, Some(3))), false);
-        assert_eq!(topic_id_of(&raw), None);
+        // A reply inside forum topic 5 even if forum_topic were unset still
+        // respects reply_to_top_id.
+        let raw = raw_message(Some(reply_header(false, Some(5), Some(3))), false);
+        assert_eq!(topic_id_of(&raw), Some(5));
 
-        // No reply header at all.
+        // A plain reply in the General topic (forum_topic = false, no top id)
+        // maps to None (General), never to the replied message id.
+        let raw = raw_message(Some(reply_header(false, None, Some(3))), false);
+        assert_eq!(topic_id_of(&raw), None);
+        assert!(topic_matches(topic_id_of(&raw), Some(GENERAL_TOPIC_ID)));
+        assert!(!topic_matches(topic_id_of(&raw), Some(3)));
+
+        // No reply header at all -> General topic.
         let raw = raw_message(None, false);
         assert_eq!(topic_id_of(&raw), None);
 
@@ -762,8 +790,7 @@ mod tests {
 
     #[test]
     fn service_messages_in_topics_are_detected() {
-        // Service messages (e.g. topic lifecycle events) also carry a reply
-        // header with the top id.
+        // Service messages with reply_to_top_id set.
         let raw = tl::enums::Message::Service(tl::types::MessageService {
             out: false,
             mentioned: false,
@@ -776,7 +803,28 @@ mod tests {
             from_id: None,
             peer_id: peer(),
             saved_peer_id: None,
-            reply_to: Some(reply_header(Some(9), None)),
+            reply_to: Some(reply_header(true, Some(9), None)),
+            date: 1_700_000_000,
+            action: tl::enums::MessageAction::Empty,
+            reactions: None,
+            ttl_period: None,
+        });
+        assert_eq!(topic_id_of(&raw), Some(9));
+
+        // Service message posted directly in topic 9 (reply_to_top_id = None).
+        let raw = tl::enums::Message::Service(tl::types::MessageService {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: false,
+            silent: false,
+            post: false,
+            legacy: false,
+            id: 12,
+            from_id: None,
+            peer_id: peer(),
+            saved_peer_id: None,
+            reply_to: Some(reply_header(true, None, Some(9))),
             date: 1_700_000_000,
             action: tl::enums::MessageAction::Empty,
             reactions: None,

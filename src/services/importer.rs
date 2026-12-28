@@ -181,16 +181,28 @@ pub async fn set_ai_max_requests_per_day(
     Ok(())
 }
 
-/// Set the storage chat for file re-uploads. Owner-only. Empty clears it
-/// (falls back to the owner's private chat).
+/// Set the storage chat for file re-uploads. Owner-only. None clears it
+/// (falls back to the owner's private chat). Zero is rejected.
 pub async fn set_storage_chat_id(
     pool: &SqlitePool,
     actor_id: i64,
     chat_id: Option<i64>,
 ) -> Result<()> {
     crate::services::admins::require_owner(pool, actor_id).await?;
+    if chat_id == Some(0) {
+        return Err(AppError::validation("storage chat id must be non-zero"));
+    }
     let value = chat_id.map(|id| id.to_string()).unwrap_or_default();
     set_setting(pool, keys::IMPORTER_STORAGE_CHAT_ID, &value).await?;
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.storage_chat_id",
+        if value.is_empty() { "default" } else { &value },
+        "ok",
+        "",
+    )
+    .await;
     Ok(())
 }
 
@@ -373,6 +385,12 @@ pub async fn get_source(pool: &SqlitePool, source_id: i64) -> Result<ImportSourc
     SourceRepo::require(&mut conn, source_id).await
 }
 
+/// Load one import run (read helper for handlers).
+pub async fn get_run(pool: &SqlitePool, run_id: i64) -> Result<ImportRun> {
+    let mut conn = pool.acquire().await?;
+    RunRepo::require(&mut conn, run_id).await
+}
+
 // ----- paged reads for the admin screens (handlers stay thin, AGENTS.md §3)
 //
 // The clamped [`Page`] is computed BEFORE the query so the SQL offset always
@@ -526,6 +544,27 @@ pub async fn set_source_schedule(
         &source_id.to_string(),
         "ok",
         "",
+    )
+    .await;
+    Ok(())
+}
+
+/// Reset a source's scan position (`last_message_id = 0`) so the next run
+/// rescans history from the beginning while preserving `import_items` and
+/// deduplication. Owner-only.
+pub async fn reset_source_progress(pool: &SqlitePool, actor_id: i64, source_id: i64) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    SourceRepo::require(&mut conn, source_id).await?;
+    SourceRepo::reset_progress(&mut conn, source_id).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.source_rescan",
+        &source_id.to_string(),
+        "ok",
+        "last_message_id=0",
     )
     .await;
     Ok(())

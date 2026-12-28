@@ -752,7 +752,10 @@ impl Pipeline {
         // ---- parsing ----
         let meta = match self.parse_group(ctx, primary, &extracted_texts).await {
             ParseOutcome::Meta(meta) => meta,
-            ParseOutcome::Defer(reason) => return GroupOutcome::Deferred(reason),
+            ParseOutcome::Defer(reason) => {
+                self.defer_group(&group, &rows, &reason).await;
+                return GroupOutcome::Deferred(reason);
+            }
             ParseOutcome::Failed(err) => {
                 return self
                     .fail_group(ctx, &group, &rows, max_id, &content_hash, &err)

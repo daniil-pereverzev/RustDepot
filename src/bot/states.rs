@@ -62,6 +62,8 @@ pub enum DialogState {
     ImporterAiRequests,
     /// Owner is editing the template field-alias map (JSON).
     ImporterAliases,
+    /// Owner is entering the storage chat id for re-uploaded attachments.
+    ImporterStorageChat,
 }
 
 impl DialogState {
@@ -280,6 +282,7 @@ mod tests {
             DialogState::ImporterAiBudget,
             DialogState::ImporterAiRequests,
             DialogState::ImporterAliases,
+            DialogState::ImporterStorageChat,
         ] {
             let raw = state.as_str();
             assert_eq!(DialogState::parse(&raw), Some(state));

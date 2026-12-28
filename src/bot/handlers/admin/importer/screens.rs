@@ -393,6 +393,65 @@ pub(crate) async fn show_runs(
     .map_err(tg)
 }
 
+pub(crate) async fn show_run_detail(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+    run_id: i64,
+) -> Result<()> {
+    let run = service::get_run(&app.pool, run_id).await?;
+    let r = ctx.renderer();
+    let status = r.t(&format!("admin.imp.run_{}", run.status().as_str()));
+    let trigger = r.t(&format!("admin.imp.trig_{}", run.trigger().as_str()));
+    let mut text = r.tf("admin.imp.run_detail_title", &[("id", &run.id.to_string())]);
+    text.push_str("\n\n");
+    text.push_str(&r.tf("admin.imp.run_detail_status", &[("value", &status)]));
+    text.push('\n');
+    text.push_str(&r.tf("admin.imp.run_detail_trigger", &[("value", &trigger)]));
+    text.push('\n');
+    text.push_str(&r.tf(
+        "admin.imp.run_detail_counts",
+        &[
+            ("fetched", &run.fetched.to_string()),
+            ("imported", &run.imported.to_string()),
+            ("skipped", &run.skipped.to_string()),
+            ("failed", &run.failed.to_string()),
+        ],
+    ));
+    text.push('\n');
+    text.push_str(&r.tf(
+        "admin.imp.run_detail_started",
+        &[("ts", &run.started_at.to_string())],
+    ));
+    if let Some(finished_at) = run.finished_at {
+        text.push('\n');
+        text.push_str(&r.tf(
+            "admin.imp.run_detail_finished",
+            &[("ts", &finished_at.to_string())],
+        ));
+    }
+    if !run.error.is_empty() {
+        text.push('\n');
+        text.push_str(&r.tf(
+            "admin.imp.run_detail_error",
+            &[("error", &escape_html(&run.error))],
+        ));
+    }
+    let sid = run.source_id.to_string();
+    let kb = ctx.kb();
+    navigation::show(
+        app,
+        bot,
+        chat_id,
+        target,
+        View::text(text, Some(kb.back_only(cb("a_imp", &["runs", &sid, "0"])))),
+    )
+    .await
+    .map_err(tg)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn show_items(
     app: &AppState,
@@ -486,6 +545,39 @@ pub(crate) async fn show_ai(
         chat_id,
         target,
         View::text(text, Some(kb.importer_ai(&settings, has_key))),
+    )
+    .await
+    .map_err(tg)
+}
+
+pub(crate) async fn show_storage(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+    notice: Option<String>,
+) -> Result<()> {
+    let settings = service::ImporterSettings::load(&app.pool).await?;
+    let r = ctx.renderer();
+    let mut text = with_notice(r.t("admin.imp.storage_title"), notice);
+    text.push_str("\n\n");
+    match settings.storage_chat_id {
+        Some(id) => text.push_str(&r.tf("admin.imp.storage_current", &[("id", &id.to_string())])),
+        None => text.push_str(&r.t("admin.imp.storage_default")),
+    }
+    text.push_str("\n\n");
+    text.push_str(&r.t("admin.imp.storage_hint"));
+    let kb = ctx.kb();
+    navigation::show(
+        app,
+        bot,
+        chat_id,
+        target,
+        View::text(
+            text,
+            Some(kb.importer_storage(settings.storage_chat_id.is_some())),
+        ),
     )
     .await
     .map_err(tg)

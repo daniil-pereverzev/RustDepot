@@ -51,6 +51,8 @@ impl Kb<'_> {
         builder =
             builder.row([self.plain(self.r.t("admin.imp.sources"), cb("a_imp", &["src", "0"]))]);
         builder = builder.row([self.plain(self.r.t("admin.imp.ai"), cb("a_imp", &["ai"]))]);
+        builder =
+            builder.row([self.plain(self.r.t("admin.imp.storage"), cb("a_imp", &["storage"]))]);
         builder = builder.row([self.plain(self.r.t("admin.imp.aliases"), cb("a_imp", &["alias"]))]);
         builder = builder.row([self.plain(self.r.t("admin.imp.stats"), cb("a_imp", &["stats"]))]);
         let _ = running;
@@ -161,10 +163,9 @@ impl Kb<'_> {
             ),
         ]);
         builder = builder.row([self.plain(
-            format!(
-                "{}: {}",
-                self.r.t("admin.imp.schedule"),
-                self.schedule_label(source.schedule())
+            self.r.tf(
+                "admin.imp.schedule",
+                &[("value", &self.schedule_label(source.schedule()))],
             ),
             cb("a_imp", &["sched", &id]),
         )]);
@@ -193,6 +194,8 @@ impl Kb<'_> {
             self.r.t("admin.imp.check_access"),
             cb("a_imp", &["check", &id]),
         )]);
+        builder =
+            builder.row([self.plain(self.r.t("admin.imp.rescan"), cb("a_imp", &["rescan", &id]))]);
         builder = builder.row([
             self.plain(self.r.t("admin.imp.runs"), cb("a_imp", &["runs", &id, "0"])),
             self.plain(
@@ -267,6 +270,21 @@ impl Kb<'_> {
         builder.as_markup()
     }
 
+    /// Storage chat settings screen (owner).
+    pub fn importer_storage(&self, configured: bool) -> InlineKeyboardMarkup {
+        let mut builder = InlineKeyboardBuilder::new();
+        builder =
+            builder.row([self.plain(self.r.t("admin.imp.storage_set"), cb("a_imp", &["storset"]))]);
+        if configured {
+            builder = builder.row([self.plain(
+                self.r.t("admin.imp.storage_reset"),
+                cb("a_imp", &["storclr"]),
+            )]);
+        }
+        builder = builder.row([self.back_button(cb("a_imp", &[]))]);
+        builder.as_markup()
+    }
+
     /// Template alias map screen.
     pub fn importer_aliases(&self, customized: bool) -> InlineKeyboardMarkup {
         let mut builder = InlineKeyboardBuilder::new();
@@ -305,7 +323,8 @@ impl Kb<'_> {
                 run.skipped,
                 run.failed
             );
-            builder = builder.row([self.plain(label, "rd.noop".to_string())]);
+            let rid = id_str(run.id);
+            builder = builder.row([self.plain(label, cb("a_imp", &["rund", &rid]))]);
         }
         let sid = id_str(source_id);
         let pager = self.pager(page, |p| cb("a_imp", &["runs", &sid, &p.to_string()]));

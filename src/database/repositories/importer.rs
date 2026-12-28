@@ -150,6 +150,18 @@ impl SourceRepo {
         Ok(())
     }
 
+    /// Reset the scan position to 0 so the next run rescans history from
+    /// the beginning while preserving all `import_items` rows (deduplication
+    /// and manual edits remain intact).
+    pub async fn reset_progress(conn: &mut SqliteConnection, id: i64) -> Result<()> {
+        sqlx::query("UPDATE import_sources SET last_message_id = 0, updated_at = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(now_unix())
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     /// Atomic single-column updates: concurrent admin actions on different
     /// settings can never overwrite each other (no read-modify-write).
     pub async fn set_parser_mode(conn: &mut SqliteConnection, id: i64, mode: &str) -> Result<()> {
@@ -375,6 +387,22 @@ impl ItemRepo {
         .bind(now_unix())
         .execute(&mut *conn)
         .await?;
+        Ok(())
+    }
+
+    /// Record a non-content deferral reason on a pending row without altering
+    /// its `pending` status or attempt counter, so the admin can inspect
+    /// deferred items and the next run retries them automatically.
+    pub async fn set_deferred(
+        conn: &mut SqliteConnection,
+        item_id: i64,
+        reason: &str,
+    ) -> Result<()> {
+        sqlx::query("UPDATE import_items SET error = ?2 WHERE id = ?1 AND status = 'pending'")
+            .bind(item_id)
+            .bind(reason)
+            .execute(&mut *conn)
+            .await?;
         Ok(())
     }
 
@@ -607,8 +635,8 @@ impl ItemRepo {
         Ok(())
     }
 
-    /// Items whose processing left a note or error (admin review queue),
-    /// newest first.
+    /// Items whose processing left a note/error or that are still pending
+    /// (deferred queue), newest first.
     pub async fn list_with_notes(
         conn: &mut SqliteConnection,
         source_id: Option<i64>,
@@ -618,7 +646,8 @@ impl ItemRepo {
         let rows = match source_id {
             Some(source_id) => {
                 sqlx::query_as::<_, ImportItem>(
-                    "SELECT * FROM import_items WHERE source_id = ?1 AND error != '' \
+                    "SELECT * FROM import_items \
+                     WHERE source_id = ?1 AND (error != '' OR status = 'pending') \
                      ORDER BY id DESC LIMIT ?2 OFFSET ?3",
                 )
                 .bind(source_id)
@@ -629,7 +658,8 @@ impl ItemRepo {
             }
             None => {
                 sqlx::query_as::<_, ImportItem>(
-                    "SELECT * FROM import_items WHERE error != '' \
+                    "SELECT * FROM import_items \
+                     WHERE error != '' OR status = 'pending' \
                      ORDER BY id DESC LIMIT ?1 OFFSET ?2",
                 )
                 .bind(limit)
@@ -641,7 +671,7 @@ impl ItemRepo {
         Ok(rows)
     }
 
-    /// Count of items with a non-empty note/error.
+    /// Count of items with a non-empty note/error or still pending (deferred).
     pub async fn count_with_notes(
         conn: &mut SqliteConnection,
         source_id: Option<i64>,
@@ -649,16 +679,19 @@ impl ItemRepo {
         Ok(match source_id {
             Some(source_id) => {
                 sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM import_items WHERE source_id = ?1 AND error != ''",
+                    "SELECT COUNT(*) FROM import_items \
+                     WHERE source_id = ?1 AND (error != '' OR status = 'pending')",
                 )
                 .bind(source_id)
                 .fetch_one(&mut *conn)
                 .await?
             }
             None => {
-                sqlx::query_scalar("SELECT COUNT(*) FROM import_items WHERE error != ''")
-                    .fetch_one(&mut *conn)
-                    .await?
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM import_items WHERE error != '' OR status = 'pending'",
+                )
+                .fetch_one(&mut *conn)
+                .await?
             }
         })
     }

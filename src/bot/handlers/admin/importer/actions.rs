@@ -181,6 +181,70 @@ pub(crate) async fn confirm_delete(
     .map_err(tg)
 }
 
+pub(crate) async fn confirm_rescan(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+    source_id: i64,
+) -> Result<()> {
+    let source = service::get_source(&app.pool, source_id).await?;
+    let r = ctx.renderer();
+    let kb = ctx.kb();
+    let id = source_id.to_string();
+    navigation::show(
+        app,
+        bot,
+        chat_id,
+        target,
+        View::text(
+            r.tf(
+                "admin.imp.rescan_confirm",
+                &[("name", &escape_html(&source.display_name()))],
+            ),
+            Some(kb.confirm("a_imp", &["rescany", &id], "a_imp", &["s", &id])),
+        ),
+    )
+    .await
+    .map_err(tg)
+}
+
+pub(crate) async fn rescan_source(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+    source_id: i64,
+) -> Result<()> {
+    if let Ok(module) = module(ctx)
+        && module.running_sources().contains(&source_id)
+    {
+        return show_source(
+            app,
+            bot,
+            ctx,
+            chat_id,
+            target,
+            source_id,
+            Some(ctx.renderer().t("admin.imp.rescan_busy")),
+        )
+        .await;
+    }
+    service::reset_source_progress(&app.pool, ctx.user.id, source_id).await?;
+    show_source(
+        app,
+        bot,
+        ctx,
+        chat_id,
+        target,
+        source_id,
+        Some(ctx.renderer().t("admin.imp.rescan_done")),
+    )
+    .await
+}
+
 pub(crate) async fn delete_source(
     app: &AppState,
     bot: &Bot,
@@ -464,6 +528,55 @@ pub(crate) async fn prompt_aliases(
     )
     .await
     .map_err(tg)
+}
+
+pub(crate) async fn prompt_storage_chat(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+) -> Result<()> {
+    services::dialogs::set_data(
+        &app.pool,
+        ctx.user.id,
+        &DialogState::ImporterStorageChat.as_str(),
+        &serde_json::json!({}),
+    )
+    .await?;
+    let r = ctx.renderer();
+    let kb = ctx.kb();
+    navigation::show(
+        app,
+        bot,
+        chat_id,
+        target,
+        View::text(
+            r.t("admin.imp.storage_prompt"),
+            Some(kb.back_only(cb("a_imp", &["storage"]))),
+        ),
+    )
+    .await
+    .map_err(tg)
+}
+
+pub(crate) async fn clear_storage_chat(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+) -> Result<()> {
+    service::set_storage_chat_id(&app.pool, ctx.user.id, None).await?;
+    show_storage(
+        app,
+        bot,
+        ctx,
+        chat_id,
+        target,
+        Some(ctx.renderer().t("admin.imp.saved")),
+    )
+    .await
 }
 
 pub(crate) async fn reset_aliases(

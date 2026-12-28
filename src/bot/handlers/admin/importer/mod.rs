@@ -238,11 +238,29 @@ pub fn handle_action<'a>(
             };
             Box::pin(check_access(app, bot, ctx, chat_id, target, source_id))
         }
+        "rescan" => {
+            let Some(source_id) = callback.arg_i64(1) else {
+                return Box::pin(async move { Err(stale()) });
+            };
+            Box::pin(confirm_rescan(app, bot, ctx, chat_id, target, source_id))
+        }
+        "rescany" => {
+            let Some(source_id) = callback.arg_i64(1) else {
+                return Box::pin(async move { Err(stale()) });
+            };
+            Box::pin(rescan_source(app, bot, ctx, chat_id, target, source_id))
+        }
         "runs" => {
             let (Some(source_id), page) = (callback.arg_i64(1), page_of(callback, 2)) else {
                 return Box::pin(async move { Err(stale()) });
             };
             Box::pin(show_runs(app, bot, ctx, chat_id, target, source_id, page))
+        }
+        "rund" => {
+            let Some(run_id) = callback.arg_i64(1) else {
+                return Box::pin(async move { Err(stale()) });
+            };
+            Box::pin(show_run_detail(app, bot, ctx, chat_id, target, run_id))
         }
         "items" | "errs" => {
             let (Some(source_id), page) = (callback.arg_i64(1), page_of(callback, 2)) else {
@@ -262,6 +280,9 @@ pub fn handle_action<'a>(
             ))
         }
         "ai" => Box::pin(show_ai(app, bot, ctx, chat_id, target, None)),
+        "storage" => Box::pin(show_storage(app, bot, ctx, chat_id, target, None)),
+        "storset" => Box::pin(prompt_storage_chat(app, bot, ctx, chat_id, target)),
+        "storclr" => Box::pin(clear_storage_chat(app, bot, ctx, chat_id, target)),
         "aitog" => Box::pin(toggle_ai(app, bot, ctx, chat_id, target)),
         "aim" => Box::pin(prompt_ai_value(
             app,
@@ -393,6 +414,30 @@ pub async fn handle_text(
             let value = if trimmed == "-" { None } else { Some(trimmed) };
             service::set_template_aliases(&app.pool, actor, value).await?;
             show_aliases(
+                app,
+                bot,
+                ctx,
+                chat_id,
+                Target::New,
+                Some(ctx.renderer().t("admin.imp.saved")),
+            )
+            .await
+        }
+        DialogState::ImporterStorageChat => {
+            let chat_id_value = if trimmed == "-" {
+                None
+            } else {
+                let parsed: i64 = trimmed
+                    .parse()
+                    .map_err(|_| AppError::validation("storage chat id must be a number"))?;
+                if parsed == 0 {
+                    return Err(AppError::validation("storage chat id must be non-zero"));
+                }
+                Some(parsed)
+            };
+            services::dialogs::clear(&app.pool, actor).await?;
+            service::set_storage_chat_id(&app.pool, actor, chat_id_value).await?;
+            show_storage(
                 app,
                 bot,
                 ctx,

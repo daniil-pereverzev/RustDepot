@@ -145,6 +145,28 @@ impl Pipeline {
         })
     }
 
+    /// Record a non-content deferral reason on every pending member so the
+    /// admin can see why the group is waiting (rows stay `pending` and
+    /// retry automatically on the next run).
+    pub(crate) async fn defer_group(
+        &self,
+        group: &[SourceMessage],
+        rows: &GroupRows,
+        reason: &str,
+    ) {
+        let Ok(mut conn) = self.pool.acquire().await else {
+            return;
+        };
+        let note = format!("deferred:{reason}");
+        for message in group {
+            if let Err(err) =
+                ItemRepo::set_deferred(&mut conn, rows.item_id_of(message.id), &note).await
+            {
+                tracing::warn!(%err, message_id = message.id, "failed to record deferred reason");
+            }
+        }
+    }
+
     /// Mark every member of a group failed (retryable) and advance the
     /// high-water mark; retries are driven by the unprocessed-item window.
     pub(crate) async fn fail_group(

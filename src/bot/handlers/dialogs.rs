@@ -61,7 +61,8 @@ async fn authorize_dialog(
         | DialogState::ImporterAiModel
         | DialogState::ImporterAiBudget
         | DialogState::ImporterAiRequests
-        | DialogState::ImporterAliases => ctx.user.role.is_owner(),
+        | DialogState::ImporterAliases
+        | DialogState::ImporterStorageChat => ctx.user.role.is_owner(),
         _ => ctx.user.role.can_manage_content(),
     };
     if allowed {
@@ -89,6 +90,7 @@ async fn authorize_dialog(
             | DialogState::ImporterAiBudget
             | DialogState::ImporterAiRequests
             | DialogState::ImporterAliases
+            | DialogState::ImporterStorageChat
     ) {
         "err.owner_only"
     } else {
@@ -541,7 +543,8 @@ async fn handle_text(
         | DialogState::ImporterAiModel
         | DialogState::ImporterAiBudget
         | DialogState::ImporterAiRequests
-        | DialogState::ImporterAliases => {
+        | DialogState::ImporterAliases
+        | DialogState::ImporterStorageChat => {
             admin::importer::handle_text(app, bot, ctx, chat_id, state, data_json, text).await
         }
         // States that do not accept free text.
