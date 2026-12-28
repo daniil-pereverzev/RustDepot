@@ -30,7 +30,7 @@ service is allowed.
 | Logging | tracing + tracing-subscriber (env-filter) | never log the bot token |
 | Error handling | thiserror, single `AppError` | |
 | Time | `std::time` + a small civil-from-days formatter (UTC), stored as INTEGER unix seconds; no date/time dependency | |
-| TLS | rustls via telers/reqwest (aws-lc-rs provider) | release binaries are glibc-linked, not static/musl |
+| TLS | rustls via telers/reqwest (aws-lc-rs provider) | release binaries are glibc-linked (`GLIBC >= 2.35`, built on `ubuntu-22.04` / `ubuntu-22.04-arm`, smoke-tested in `ghcr.io/pterodactyl/yolks:debian`), not static/musl |
 | CI | GitHub Actions: fmt, clippy, check, test, cargo-deny, Linux+Windows builds | |
 
 ## 3. Architecture: modular monolith, layered

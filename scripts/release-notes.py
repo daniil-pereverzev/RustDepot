@@ -250,7 +250,7 @@ def render_notes(
     lines.append("")
     lines.append(
         "SHA-256 checksums (`.sha256`) are attached to every archive. "
-        "Prebuilt binaries require a glibc-based Linux distribution."
+        "Prebuilt binaries require a glibc-based Linux distribution (glibc >= 2.35; Debian 12+, Ubuntu 22.04+)."
     )
     lines.append("")
 

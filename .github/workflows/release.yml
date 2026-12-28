@@ -39,9 +39,9 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,6 +52,21 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "$TARGET"
+      - name: Check maximum required GLIBC version
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/rustdepot"
+          MAX_GLIBC=$(readelf -V "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -V | tail -n 1 || true)
+          echo "Maximum required GLIBC version: ${MAX_GLIBC:-none}"
+          if [ -n "$MAX_GLIBC" ]; then
+            HIGHEST=$(printf '%s\n2.35\n' "$MAX_GLIBC" | sort -V | tail -n 1)
+            if [ "$HIGHEST" != "2.35" ]; then
+              echo "ERROR: binary requires GLIBC_${MAX_GLIBC}, which exceeds the 2.35 compatibility baseline." >&2
+              exit 1
+            fi
+          fi
       - name: Package binary and checksum
         env:
           TARGET: ${{ matrix.target }}
@@ -69,6 +84,47 @@ jobs:
           grep -qx 'LICENSE' <<<"$contents"
           cd dist
           sha256sum "rustdepot-${TARGET}.tar.gz" > "rustdepot-${TARGET}.tar.gz.sha256"
+      - name: Smoke-test release binary in Pterodactyl Debian Yolks image
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rm -rf smoke-extract smoke-data
+          mkdir -p smoke-extract smoke-data
+          tar -xzf "dist/rustdepot-${TARGET}.tar.gz" -C smoke-extract rustdepot
+          chmod 0755 smoke-extract/rustdepot
+          chmod 0777 smoke-data
+          docker run --rm \
+            -v "$PWD/smoke-extract/rustdepot:/app/rustdepot:ro" \
+            -v "$PWD/smoke-data:/data" \
+            -e BOT_TOKEN="123456:smoke-test-token" \
+            -e OWNER_ID="123456789" \
+            -e DATA_DIR="/data" \
+            -e RUST_LOG="info" \
+            --entrypoint bash \
+            ghcr.io/pterodactyl/yolks:debian \
+            -c '
+              set -euo pipefail
+              ldd --version | head -n 1
+              LDD_OUT="$(ldd /app/rustdepot 2>&1)"
+              echo "$LDD_OUT"
+              if grep -qE "not found|version .*GLIBC_" <<<"$LDD_OUT"; then
+                echo "ERROR: dynamic linker check failed inside Yolks container" >&2
+                exit 1
+              fi
+              set +e
+              timeout 8 /app/rustdepot > /tmp/smoke.log 2>&1
+              RC=$?
+              set -e
+              cat /tmp/smoke.log
+              if [ "$RC" -ne 124 ] && [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then
+                echo "ERROR: unexpected exit code $RC (possible linker or crash failure)" >&2
+                exit 1
+              fi
+              test -f /data/rustdepot.db
+              grep -q "database ready" /tmp/smoke.log
+              echo "Smoke test OK: binary linked, SQLite migrated, and startup reached bot runtime."
+            '
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
         with:
