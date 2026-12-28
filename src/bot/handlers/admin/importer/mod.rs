@@ -250,6 +250,22 @@ pub fn handle_action<'a>(
             };
             Box::pin(rescan_source(app, bot, ctx, chat_id, target, source_id))
         }
+        "retryskip" => {
+            let Some(source_id) = callback.arg_i64(1) else {
+                return Box::pin(async move { Err(stale()) });
+            };
+            Box::pin(confirm_retry_skipped(
+                app, bot, ctx, chat_id, target, source_id,
+            ))
+        }
+        "retryskipy" => {
+            let Some(source_id) = callback.arg_i64(1) else {
+                return Box::pin(async move { Err(stale()) });
+            };
+            Box::pin(retry_skipped_source(
+                app, bot, ctx, chat_id, target, source_id,
+            ))
+        }
         "runs" => {
             let (Some(source_id), page) = (callback.arg_i64(1), page_of(callback, 2)) else {
                 return Box::pin(async move { Err(stale()) });

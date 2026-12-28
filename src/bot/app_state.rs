@@ -75,6 +75,10 @@ pub struct AppState {
     pub limiter: Arc<RateLimiter>,
     /// Optional module subsystem (lifecycle, persisted enablement).
     pub modules: Arc<ModuleManager>,
+    /// Bounded cache of the last edited payload hash per `(chat_id, message_id)`
+    /// so repeated identical callbacks skip the HTTP request and avoid telers
+    /// logging `TelegramBadRequest: message is not modified` as ERROR.
+    last_edit_hashes: Arc<Mutex<HashMap<(i64, i64), u64>>>,
 }
 
 impl AppState {
@@ -92,7 +96,27 @@ impl AppState {
             design_icons_refresh: Default::default(),
             limiter: Arc::new(RateLimiter::new(40, 15)),
             modules,
+            last_edit_hashes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn last_edit_hash(&self, chat_id: i64, message_id: i64) -> Option<u64> {
+        self.last_edit_hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(chat_id, message_id))
+            .copied()
+    }
+
+    pub fn store_edit_hash(&self, chat_id: i64, message_id: i64, hash: u64) {
+        let mut map = self
+            .last_edit_hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert((chat_id, message_id), hash);
     }
 
     pub async fn refresh_design_icons(&self) -> crate::error::Result<bool> {

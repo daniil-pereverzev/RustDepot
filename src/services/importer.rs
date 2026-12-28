@@ -549,6 +549,27 @@ pub async fn set_source_schedule(
     Ok(())
 }
 
+/// Bulk-reset skipped items of a source back to `pending` so the next run
+/// reprocesses them under the current parser mode/categories while preserving
+/// all already-imported materials and album integrity. Owner-only.
+pub async fn retry_skipped_items(pool: &SqlitePool, actor_id: i64, source_id: i64) -> Result<u64> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    let mut conn = pool.acquire().await?;
+    SourceRepo::require(&mut conn, source_id).await?;
+    let count = ItemRepo::reset_skipped_by_source(&mut conn, source_id).await?;
+    drop(conn);
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.retry_skipped",
+        &source_id.to_string(),
+        "ok",
+        &format!("reset={count}"),
+    )
+    .await;
+    Ok(count)
+}
+
 /// Reset a source's scan position (`last_message_id = 0`) so the next run
 /// rescans history from the beginning while preserving `import_items` and
 /// deduplication. Owner-only.

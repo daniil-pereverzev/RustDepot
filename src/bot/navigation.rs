@@ -445,6 +445,19 @@ async fn send_new(
     }
 }
 
+fn edit_payload_hash(kind: &str, content: &str, markup: &Option<InlineKeyboardMarkup>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    kind.hash(&mut hasher);
+    content.hash(&mut hasher);
+    if let Some(markup) = markup {
+        serde_json::to_string(markup)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 async fn try_send(
     app: &AppState,
     bot: &Bot,
@@ -462,6 +475,14 @@ async fn try_send(
         Target::New => send_new(bot, chat_id, view, rich_message).await,
         Target::EditRich(message_id) => match rich_message {
             Some(rich_message) => {
+                let hash = edit_payload_hash(
+                    "rich",
+                    &serde_json::to_string(&rich_message).unwrap_or_default(),
+                    &None,
+                );
+                if app.last_edit_hash(chat_id, message_id) == Some(hash) {
+                    return Ok(None);
+                }
                 let response = bot
                     .send(
                         EditMessageText::new()
@@ -471,6 +492,7 @@ async fn try_send(
                     )
                     .await
                     .map_err(AttemptError::rich)?;
+                app.store_edit_hash(chat_id, message_id, hash);
                 Ok(either_photo_file_id(response))
             }
             // Rich -> classic conversion is not documented; make the mode
@@ -483,6 +505,11 @@ async fn try_send(
             None if view.photo.is_some() => send_classic_new(bot, chat_id, view).await,
             None => {
                 let text = classic_text(view, CLASSIC_TEXT_LIMIT).map_err(AttemptError::classic)?;
+                let markup = classic_markup(&view.markup);
+                let hash = edit_payload_hash("text", &text, &markup);
+                if app.last_edit_hash(chat_id, message_id) == Some(hash) {
+                    return Ok(None);
+                }
                 let response = bot
                     .send(
                         EditMessageText::new()
@@ -491,10 +518,11 @@ async fn try_send(
                             .text(text)
                             .parse_mode("HTML")
                             .link_preview_options_option(footer_link_preview(view))
-                            .reply_markup_option(classic_markup(&view.markup)),
+                            .reply_markup_option(markup),
                     )
                     .await
                     .map_err(AttemptError::classic)?;
+                app.store_edit_hash(chat_id, message_id, hash);
                 Ok(either_photo_file_id(response))
             }
         },

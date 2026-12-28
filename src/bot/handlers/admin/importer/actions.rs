@@ -127,7 +127,7 @@ pub(crate) async fn create_source_from_pick(
             .unwrap_or_default(),
         None => String::new(),
     };
-    let source = service::create_source(
+    let source = match service::create_source(
         &app.pool,
         ctx.user.id,
         crate::database::repositories::importer::NewSource {
@@ -139,7 +139,23 @@ pub(crate) async fn create_source_from_pick(
             topic_title: &topic_title,
         },
     )
-    .await?;
+    .await
+    {
+        Ok(source) => source,
+        Err(AppError::Conflict(_)) => {
+            return show_sources(
+                app,
+                bot,
+                ctx,
+                chat_id,
+                target,
+                0,
+                Some(r.t("admin.imp.source_already_exists")),
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
     show_source(
         app,
         bot,
@@ -208,6 +224,64 @@ pub(crate) async fn confirm_rescan(
     )
     .await
     .map_err(tg)
+}
+
+pub(crate) async fn confirm_retry_skipped(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+    source_id: i64,
+) -> Result<()> {
+    let source = service::get_source(&app.pool, source_id).await?;
+    let r = ctx.renderer();
+    let kb = ctx.kb();
+    let id = source_id.to_string();
+    navigation::show(
+        app,
+        bot,
+        chat_id,
+        target,
+        View::text(
+            r.tf(
+                "admin.imp.retry_skipped_confirm",
+                &[("name", &escape_html(&source.display_name()))],
+            ),
+            Some(kb.confirm("a_imp", &["retryskipy", &id], "a_imp", &["s", &id])),
+        ),
+    )
+    .await
+    .map_err(tg)
+}
+
+pub(crate) async fn retry_skipped_source(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+    source_id: i64,
+) -> Result<()> {
+    if let Ok(module) = module(ctx)
+        && module.running_sources().contains(&source_id)
+    {
+        return show_source(
+            app,
+            bot,
+            ctx,
+            chat_id,
+            target,
+            source_id,
+            Some(ctx.renderer().t("admin.imp.rescan_busy")),
+        )
+        .await;
+    }
+    let count = service::retry_skipped_items(&app.pool, ctx.user.id, source_id).await?;
+    let notice = ctx
+        .renderer()
+        .tf("admin.imp.retry_skipped_done", &[("n", &count.to_string())]);
+    show_source(app, bot, ctx, chat_id, target, source_id, Some(notice)).await
 }
 
 pub(crate) async fn rescan_source(

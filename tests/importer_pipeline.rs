@@ -2494,3 +2494,221 @@ async fn rescan_after_reset_progress_imports_missed_without_duplicates() {
     assert_eq!(third.counters.imported, 1);
     assert_eq!(fx.material_count().await, 2);
 }
+
+#[tokio::test]
+async fn ai_mode_without_global_enable_reports_ai_disabled() {
+    // Source allows AI, provider is configured, but global importer.ai_enabled
+    // is still OFF (default). Error must be `ai_disabled`, NOT misleading
+    // `ai_not_consented`.
+    let fx = Fixture::new(vec![message(1, "raw text")]).await;
+    fx.set_mode(ParserMode::Ai, true).await;
+
+    let summary = fx.run().await;
+    assert_eq!(summary.status, RunStatus::Cancelled);
+    assert_eq!(fx.ai.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        summary.error.contains("ai_disabled"),
+        "must report ai_disabled when only global switch is off: {}",
+        summary.error
+    );
+    let item = fx.item(1).await;
+    assert_eq!(item.status(), ItemStatus::Pending);
+    assert_eq!(item.error, "deferred:ai_disabled");
+}
+
+#[tokio::test]
+async fn end_to_end_enable_ai_callback_persists_and_invokes_provider() {
+    // Full E2E flow:
+    // 1. Admin enables global AI via callback `rd.a_imp.aitog`.
+    // 2. Admin grants per-source AI consent via `rd.a_imp.atog.<source_id>`
+    //    and selects AI mode via `rd.a_imp.mode.<source_id>.ai`.
+    // 3. Verify SQLite persisted both settings.
+    // 4. Run pipeline with mock AI provider and assert it was invoked and
+    //    imported the draft material.
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+
+    let source_id = rustdepot::services::importer::create_source(
+        &t.db.pool,
+        OWNER_ID,
+        NewSource {
+            kind: "telegram",
+            chat_id: -100999,
+            chat_title: "AI Channel",
+            chat_username: None,
+            topic_id: None,
+            topic_title: "",
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+
+    // 1. Toggle global AI ON via admin callback.
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp.aitog"))
+        .await;
+    // 2. Toggle source allow_ai ON and mode -> AI via admin callbacks.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.atog.{source_id}")),
+    )
+    .await;
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.mode.{source_id}.ai")),
+    )
+    .await;
+
+    // 3. Verify persisted state in SQLite.
+    let settings = rustdepot::services::importer::ImporterSettings::load(&t.db.pool)
+        .await
+        .unwrap();
+    assert!(
+        settings.ai_enabled,
+        "global importer.ai_enabled must be true"
+    );
+    let mut conn = t.db.conn().await;
+    let src = SourceRepo::require(&mut conn, source_id).await.unwrap();
+    assert!(src.allow_ai, "source allow_ai must be true");
+    assert_eq!(src.parser_mode(), ParserMode::Ai);
+    drop(conn);
+
+    // 4. Run pipeline with mock AI provider on the exact same DB pool.
+    let source = Arc::new(MockSource::new(vec![message(
+        1,
+        "Unstructured post requiring AI parsing",
+    )]));
+    let uploader = Arc::new(MockUploader::new());
+    let ai = Arc::new(MockAi::returning(ok_ai_response(serde_json::json!({
+        "title": "AI Imported Title",
+        "description": "Parsed by mock AI",
+        "categories": ["ChatGPT"],
+        "providers": [],
+        "models": [],
+        "language": "en",
+        "tags": [],
+        "status": null,
+        "usage": null,
+        "version": null
+    }))));
+    let pipeline = Pipeline::new(t.db.pool.clone(), OWNER_ID, uploader, Some(ai.clone()))
+        .with_source("telegram", source);
+    let cancel = CancellationToken::new();
+    let summary = pipeline
+        .run_source(source_id, RunTrigger::Manual, &cancel)
+        .await;
+
+    assert_eq!(
+        ai.calls.load(Ordering::SeqCst),
+        1,
+        "mock AI provider must be called"
+    );
+    assert_eq!(summary.status, RunStatus::Ok, "run ok: {:?}", summary);
+    assert_eq!(summary.counters.imported, 1);
+}
+
+#[tokio::test]
+async fn template_skips_then_switch_to_ai_bulk_retry_imports_without_duplicates() {
+    // Regression for source_id=4 run_id=19:
+    // 1. Template parser imports 1 structured post and skips 2 unstructured posts.
+    // 2. Rescanning without resetting skipped rows reports them under `already_done`
+    //    (0 imported, 0 skipped, 0 failed, 3 already_done — no duplicates).
+    // 3. Admin switches to AI mode, enables global AI + source consent, and triggers
+    //    bulk retry of skipped items.
+    // 4. Next run calls mock AI ONLY for the 2 previously skipped posts and imports
+    //    them, leaving 3 unique materials (never duplicating the template-imported one).
+    let fx = Fixture::new(vec![
+        message(
+            1,
+            "Название: Structured\nКатегория: ChatGPT\nОписание: Valid",
+        ),
+        message(2, "Unstructured post A"),
+        message(3, "Unstructured post B"),
+    ])
+    .await;
+
+    // 1. Template run.
+    let first = fx.run().await;
+    assert_eq!(first.counters.fetched, 3);
+    assert_eq!(first.counters.imported, 1);
+    assert_eq!(first.counters.skipped, 2);
+    assert_eq!(first.counters.already_done, 0);
+    assert_eq!(fx.material_count().await, 1);
+    assert_eq!(fx.ai.calls.load(Ordering::SeqCst), 0);
+
+    // 2. Rescan without resetting skipped items: all 3 counted as already_done.
+    rustdepot::services::importer::reset_source_progress(&fx.db.pool, OWNER_ID, fx.source_id)
+        .await
+        .unwrap();
+    let rescan = fx.run().await;
+    assert_eq!(rescan.counters.fetched, 3);
+    assert_eq!(rescan.counters.imported, 0);
+    assert_eq!(rescan.counters.skipped, 0);
+    assert_eq!(rescan.counters.failed, 0);
+    assert_eq!(rescan.counters.already_done, 3);
+    assert_eq!(fx.material_count().await, 1);
+
+    // 3. Switch to AI mode, enable AI, and bulk-reset skipped items.
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+    let reset_count =
+        rustdepot::services::importer::retry_skipped_items(&fx.db.pool, OWNER_ID, fx.source_id)
+            .await
+            .unwrap();
+    assert_eq!(reset_count, 2, "only the 2 skipped items are reset");
+
+    // 4. Re-run with a repeating AI provider: only the 2 skipped items go to AI;
+    //    already-imported post 1 is untouched.
+    struct RepeatingAi(AtomicUsize);
+    impl AiProvider for RepeatingAi {
+        fn id(&self) -> &'static str {
+            "mock-repeat"
+        }
+        fn complete<'a>(
+            &'a self,
+            _request: &'a AiRequest,
+            _cancel: &'a CancellationToken,
+        ) -> AiFuture<'a> {
+            Box::pin(async move {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                ok_ai_response(serde_json::json!({
+                    "title": format!("AI Material {n}"),
+                    "description": "Parsed by AI",
+                    "categories": ["ChatGPT"],
+                    "providers": [],
+                    "models": [],
+                    "language": "en",
+                    "tags": [],
+                    "status": null,
+                    "usage": null,
+                    "version": null
+                }))
+            })
+        }
+    }
+    let ai = Arc::new(RepeatingAi(AtomicUsize::new(0)));
+    let pipeline = Pipeline::new(
+        fx.db.pool.clone(),
+        OWNER_ID,
+        fx.uploader.clone(),
+        Some(ai.clone()),
+    )
+    .with_source("telegram", fx.source.clone());
+    let cancel = CancellationToken::new();
+    let ai_run = pipeline
+        .run_source(fx.source_id, RunTrigger::Manual, &cancel)
+        .await;
+    assert_eq!(ai_run.status, RunStatus::Ok, "run ok: {:?}", ai_run);
+    assert_eq!(ai_run.counters.imported, 2);
+    assert_eq!(
+        ai.0.load(Ordering::SeqCst),
+        2,
+        "AI must only be called for the 2 previously skipped posts"
+    );
+    assert_eq!(
+        fx.material_count().await,
+        3,
+        "1 template + 2 AI materials, zero duplicates"
+    );
+}

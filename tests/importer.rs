@@ -362,6 +362,7 @@ async fn runs_track_history_and_recover_from_crashes() {
             imported: 7,
             skipped: 2,
             failed: 1,
+            already_done: 0,
         },
         "",
     )

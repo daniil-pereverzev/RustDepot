@@ -194,8 +194,13 @@ impl Kb<'_> {
             self.r.t("admin.imp.check_access"),
             cb("a_imp", &["check", &id]),
         )]);
-        builder =
-            builder.row([self.plain(self.r.t("admin.imp.rescan"), cb("a_imp", &["rescan", &id]))]);
+        builder = builder.row([
+            self.plain(self.r.t("admin.imp.rescan"), cb("a_imp", &["rescan", &id])),
+            self.plain(
+                self.r.t("admin.imp.retry_skipped"),
+                cb("a_imp", &["retryskip", &id]),
+            ),
+        ]);
         builder = builder.row([
             self.plain(self.r.t("admin.imp.runs"), cb("a_imp", &["runs", &id, "0"])),
             self.plain(

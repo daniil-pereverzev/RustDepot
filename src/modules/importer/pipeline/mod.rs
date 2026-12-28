@@ -247,6 +247,17 @@ impl Pipeline {
         {
             tracing::warn!(%err, run_id = run.id, "failed to finish import run row");
         }
+        tracing::info!(
+            run_id = run.id,
+            source_id,
+            status = summary.status.as_str(),
+            fetched = summary.counters.fetched,
+            imported = summary.counters.imported,
+            skipped = summary.counters.skipped,
+            failed = summary.counters.failed,
+            already_done = summary.counters.already_done,
+            "import run finished"
+        );
         crate::services::audit::log_lossy(
             &self.pool,
             self.owner_id,
@@ -254,11 +265,12 @@ impl Pipeline {
             &source_id.to_string(),
             summary.status.as_str(),
             &format!(
-                "fetched={} imported={} skipped={} failed={}",
+                "fetched={} imported={} skipped={} failed={} already_done={}",
                 summary.counters.fetched,
                 summary.counters.imported,
                 summary.counters.skipped,
-                summary.counters.failed
+                summary.counters.failed,
+                summary.counters.already_done
             ),
         )
         .await;
@@ -357,6 +369,15 @@ impl Pipeline {
             // scan position is treated as exhaustion so a faulty source
             // cannot spin the loop forever.
             let end_of_history = !batch.has_more || batch.max_scanned_id <= after_id;
+            tracing::debug!(
+                source_id = source.id,
+                after_id,
+                matching = batch.messages.len(),
+                max_scanned_id = batch.max_scanned_id,
+                has_more = batch.has_more,
+                end_of_history,
+                "import fetch batch received"
+            );
             buffer.extend(batch.messages);
             for group in drain_groups(&mut buffer, end_of_history) {
                 if cancel.is_cancelled() {
@@ -383,7 +404,7 @@ impl Pipeline {
                             ));
                         }
                     }
-                    GroupOutcome::AlreadyDone => {}
+                    GroupOutcome::AlreadyDone => counters.already_done += 1,
                     GroupOutcome::Deferred(reason) => {
                         // Parsing is impossible right now for a reason that is
                         // not a property of the message content (AI consent,
@@ -459,17 +480,46 @@ impl Pipeline {
                     if item.content_sha256 != content_hash {
                         // Source edited after import: flag it, never touch the
                         // (possibly hand-edited) catalog material.
+                        tracing::debug!(
+                            source_id = ctx.source.id,
+                            message_id = primary.id,
+                            item_id = item.id,
+                            "already imported; source content changed (flagged source_edited)"
+                        );
                         if let Ok(mut conn) = self.pool.acquire().await
                             && let Err(err) =
                                 ItemRepo::note_source_edit(&mut conn, item.id, &content_hash).await
                         {
                             tracing::warn!(%err, item_id = item.id, "failed to note source edit");
                         }
+                    } else {
+                        tracing::debug!(
+                            source_id = ctx.source.id,
+                            message_id = primary.id,
+                            item_id = item.id,
+                            "group skipped before parse: already imported"
+                        );
                     }
                     return GroupOutcome::AlreadyDone;
                 }
-                ItemStatus::Skipped => return GroupOutcome::AlreadyDone,
+                ItemStatus::Skipped => {
+                    tracing::debug!(
+                        source_id = ctx.source.id,
+                        message_id = primary.id,
+                        item_id = item.id,
+                        reason = %item.error,
+                        "group skipped before parse: previously skipped"
+                    );
+                    return GroupOutcome::AlreadyDone;
+                }
                 ItemStatus::Failed if item.attempts >= self.max_attempts => {
+                    tracing::debug!(
+                        source_id = ctx.source.id,
+                        message_id = primary.id,
+                        item_id = item.id,
+                        attempts = item.attempts,
+                        "group skipped before parse: max attempts exhausted"
+                    );
                     return GroupOutcome::AlreadyDone;
                 }
                 ItemStatus::Pending | ItemStatus::Failed => {}
@@ -524,6 +574,12 @@ impl Pipeline {
                                 tracing::warn!(%err, item_id = member.id, "failed to mark album member merged");
                             }
                         }
+                        tracing::debug!(
+                            source_id = ctx.source.id,
+                            message_id = primary.id,
+                            grouped_id,
+                            "group skipped before parse: album already produced a material"
+                        );
                         return GroupOutcome::AlreadyDone;
                     }
                 }
@@ -536,6 +592,11 @@ impl Pipeline {
         // redistributed through the catalog. Skip the whole group before any
         // download or upload happens; the reason stays visible for the admin.
         if group.iter().any(|m| m.protected) {
+            tracing::debug!(
+                source_id = ctx.source.id,
+                message_id = primary.id,
+                "group skipped: protected_content"
+            );
             return self
                 .skip_group(
                     ctx,
@@ -753,10 +814,22 @@ impl Pipeline {
         let meta = match self.parse_group(ctx, primary, &extracted_texts).await {
             ParseOutcome::Meta(meta) => meta,
             ParseOutcome::Defer(reason) => {
+                tracing::debug!(
+                    source_id = ctx.source.id,
+                    message_id = primary.id,
+                    reason = %reason,
+                    "group deferred: leaving pending"
+                );
                 self.defer_group(&group, &rows, &reason).await;
                 return GroupOutcome::Deferred(reason);
             }
             ParseOutcome::Failed(err) => {
+                tracing::debug!(
+                    source_id = ctx.source.id,
+                    message_id = primary.id,
+                    error = %err,
+                    "group failed during parse"
+                );
                 return self
                     .fail_group(ctx, &group, &rows, max_id, &content_hash, &err)
                     .await;
@@ -764,6 +837,13 @@ impl Pipeline {
             ParseOutcome::Cancelled => return GroupOutcome::Cancelled,
         };
         if !meta.is_importable() {
+            tracing::debug!(
+                source_id = ctx.source.id,
+                message_id = primary.id,
+                group_len = group.len(),
+                parser_mode = ctx.source.parser_mode().as_str(),
+                "group skipped: incomplete_metadata"
+            );
             return self
                 .skip_group(
                     ctx,
@@ -815,6 +895,11 @@ impl Pipeline {
             (ids, status_id, no_category)
         };
         if no_category {
+            tracing::debug!(
+                source_id = ctx.source.id,
+                message_id = primary.id,
+                "group skipped: no_category_match"
+            );
             return self
                 .skip_group(
                     ctx,
@@ -885,6 +970,13 @@ impl Pipeline {
             return GroupOutcome::Failed { registered: true };
         }
         drop(conn);
+        tracing::debug!(
+            source_id = ctx.source.id,
+            message_id = primary.id,
+            material_id = material.id,
+            group_len = group.len(),
+            "group imported"
+        );
         crate::services::audit::log_lossy(
             &self.pool,
             self.owner_id,

@@ -508,12 +508,15 @@ pub struct AiUsage {
 }
 
 /// Counters of one finished run, written back to `import_runs`.
+/// `already_done` is tracked per run for diagnostics without altering the
+/// v0.4.0 `import_runs` table schema.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunCounters {
     pub fetched: i64,
     pub imported: i64,
     pub skipped: i64,
     pub failed: i64,
+    pub already_done: i64,
 }
 
 /// Current unix time helper re-exported for importer services.

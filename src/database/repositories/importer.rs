@@ -419,6 +419,34 @@ impl ItemRepo {
         Ok(())
     }
 
+    /// Bulk-reset skipped items of a source back to `pending` so a new parser
+    /// mode (e.g. switching Template -> AI) or updated categories can reprocess
+    /// them. Albums containing any imported or material-linked member are
+    /// excluded intact so live materials are never duplicated or touched.
+    pub async fn reset_skipped_by_source(
+        conn: &mut SqliteConnection,
+        source_id: i64,
+    ) -> Result<u64> {
+        let affected = sqlx::query(
+            "UPDATE import_items \
+             SET status = 'pending', error = '', attempts = 0, processed_at = NULL \
+             WHERE source_id = ?1 \
+               AND status = 'skipped' \
+               AND material_id IS NULL \
+               AND (grouped_id IS NULL OR grouped_id NOT IN ( \
+                   SELECT grouped_id FROM import_items \
+                   WHERE source_id = ?1 \
+                     AND grouped_id IS NOT NULL \
+                     AND (status = 'imported' OR material_id IS NOT NULL) \
+               ))",
+        )
+        .bind(source_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        Ok(affected)
+    }
+
     /// Oldest message id that still needs processing (pending or failed with
     /// attempts left). The fetch window starts here so restarts resume
     /// without losing progress.

@@ -552,6 +552,7 @@ async fn run_history_button_opens_run_details() {
                 imported: 0,
                 skipped: 0,
                 failed: 0,
+                already_done: 0,
             },
             "paused: <ai_not_consented>",
         )
@@ -589,8 +590,12 @@ async fn run_history_button_opens_run_details() {
         "detail title: {last}"
     );
     assert!(
-        last.contains("paused: &lt;ai_not_consented&gt;"),
-        "detail error must be shown and HTML-escaped: {last}"
+        last.contains("paused (&lt;ai_not_consented&gt;)"),
+        "detail error must be shown, localized, and HTML-escaped: {last}"
+    );
+    assert!(
+        last.contains("UTC"),
+        "run detail must show readable UTC dates, not raw unix timestamps: {last}"
     );
     assert!(
         last.contains(&format!("rd.a_imp.runs.{source_id}.0")),
@@ -694,8 +699,8 @@ async fn errors_screen_shows_deferred_and_legacy_pending_items() {
     let bodies = t.bodies_for("editMessageText").await;
     let last = bodies.last().unwrap();
     assert!(
-        last.contains("#10") && last.contains("deferred:ai_not_consented"),
-        "deferred item and reason must appear in errors screen: {last}"
+        last.contains("#10") && last.contains("deferred (AI not allowed for this source)"),
+        "deferred item and localized reason must appear in errors screen: {last}"
     );
     assert!(
         last.contains("#11") && last.contains("pending"),
@@ -772,4 +777,57 @@ async fn owner_rescan_history_resets_cursor_preserving_items() {
     .await
     .unwrap();
     assert!(item.is_some(), "existing item row preserved for dedup");
+}
+
+#[tokio::test]
+async fn repeated_identical_callback_skips_redundant_edit() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp")).await;
+    let after_first = t.bodies_for("editMessageText").await.len();
+    assert_eq!(after_first, 1);
+
+    // Repeating the exact same callback on the same message must not issue
+    // a duplicate editMessageText (which causes TelegramBadRequest: message
+    // is not modified and an ERROR log inside telers).
+    t.feed(&mut d, &callback_update(OWNER_ID, "rd.a_imp")).await;
+    let after_second = t.bodies_for("editMessageText").await.len();
+    assert_eq!(
+        after_second, after_first,
+        "identical edit payload must be deduplicated"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_source_returns_localized_message() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let source_id = create_source(&t, -100955).await;
+    assert!(source_id > 0);
+
+    // Service conflict is mapped to the localized UI key in locales.
+    let err = rustdepot::services::importer::create_source(
+        &t.db.pool,
+        OWNER_ID,
+        rustdepot::database::repositories::importer::NewSource {
+            kind: "telegram",
+            chat_id: -100955,
+            chat_title: "UI Channel",
+            chat_username: Some("uichannel"),
+            topic_id: None,
+            topic_title: "",
+        },
+    )
+    .await
+    .expect_err("duplicate source must fail with conflict");
+    assert!(matches!(err, rustdepot::error::AppError::Conflict(_)));
+
+    let r = rustdepot::bot::rendering::Renderer::new(&t.app.locales, "en");
+    let msg = r.t("admin.imp.source_already_exists");
+    assert!(
+        msg.contains("already configured"),
+        "expected localized duplicate message: {msg}"
+    );
 }

@@ -11,7 +11,7 @@ use crate::bot::app_state::AppState;
 use crate::bot::keyboards::cb;
 use crate::bot::keyboards::importer::IMPORTER_PAGE_SIZE;
 use crate::bot::navigation::{self, Target, View};
-use crate::bot::rendering::escape_html;
+use crate::bot::rendering::{escape_html, format_date};
 use crate::domain::importer::ScheduleValue;
 use crate::error::{AppError, Result};
 use crate::modules::Module;
@@ -300,7 +300,7 @@ pub(crate) async fn show_source(
     ));
     if let Some(sync) = source.last_sync_at {
         text.push('\n');
-        text.push_str(&r.tf("admin.imp.last_sync", &[("ts", &sync.to_string())]));
+        text.push_str(&r.tf("admin.imp.last_sync", &[("ts", &format_date(sync))]));
     }
     text.push('\n');
     text.push_str(&r.tf(
@@ -423,20 +423,20 @@ pub(crate) async fn show_run_detail(
     text.push('\n');
     text.push_str(&r.tf(
         "admin.imp.run_detail_started",
-        &[("ts", &run.started_at.to_string())],
+        &[("ts", &format_date(run.started_at))],
     ));
     if let Some(finished_at) = run.finished_at {
         text.push('\n');
         text.push_str(&r.tf(
             "admin.imp.run_detail_finished",
-            &[("ts", &finished_at.to_string())],
+            &[("ts", &format_date(finished_at))],
         ));
     }
     if !run.error.is_empty() {
         text.push('\n');
         text.push_str(&r.tf(
             "admin.imp.run_detail_error",
-            &[("error", &escape_html(&run.error))],
+            &[("error", &localize_reason(&r, &run.error))],
         ));
     }
     let sid = run.source_id.to_string();
@@ -482,6 +482,20 @@ pub(crate) async fn show_items(
     if items.is_empty() {
         text.push_str("\n\n");
         text.push_str(&r.t("admin.imp.no_items"));
+    } else if op == "errs" {
+        text.push_str("\n\n");
+        for item in &items {
+            let status = r.t(&format!("admin.imp.item_{}", item.status().as_str()));
+            if item.error.is_empty() {
+                text.push_str(&format!("#{} {status}\n", item.source_message_id));
+            } else {
+                let reason = localize_reason(&r, &item.error);
+                text.push_str(&format!(
+                    "#{} {status} — {reason}\n",
+                    item.source_message_id
+                ));
+            }
+        }
     }
     let kb = ctx.kb();
     navigation::show(
@@ -548,6 +562,45 @@ pub(crate) async fn show_ai(
     )
     .await
     .map_err(tg)
+}
+
+pub(crate) fn localize_reason(r: &crate::bot::rendering::Renderer<'_>, raw: &str) -> String {
+    if let Some(reason) = raw.strip_prefix("deferred:") {
+        let localized = localize_reason_code(r, reason);
+        return r.tf("admin.imp.reason_deferred", &[("reason", &localized)]);
+    }
+    if let Some(rest) = raw
+        .strip_prefix("paused: ")
+        .and_then(|s| s.split(';').next())
+    {
+        let localized = localize_reason_code(r, rest.trim());
+        return r.tf("admin.imp.reason_paused", &[("reason", &localized)]);
+    }
+    localize_reason_code(r, raw)
+}
+
+fn localize_reason_code(r: &crate::bot::rendering::Renderer<'_>, code: &str) -> String {
+    if let Some(detail) = code.strip_prefix("invalid_metadata:") {
+        return r.tf(
+            "admin.imp.reason_invalid_metadata",
+            &[("detail", &escape_html(detail))],
+        );
+    }
+    let key = match code {
+        "incomplete_metadata" => "admin.imp.reason_incomplete_metadata",
+        "no_category_match" => "admin.imp.reason_no_category_match",
+        "protected_content" => "admin.imp.reason_protected_content",
+        "album_merged" => "admin.imp.reason_album_merged",
+        "source_edited" => "admin.imp.reason_source_edited",
+        "ai_not_consented" => "admin.imp.reason_ai_not_consented",
+        "ai_disabled" => "admin.imp.reason_ai_disabled",
+        "ai_not_configured" => "admin.imp.reason_ai_not_configured",
+        "ai_budget_exhausted" => "admin.imp.reason_ai_budget_exhausted",
+        "ai_request_cap_reached" => "admin.imp.reason_ai_request_cap_reached",
+        "ai_budget_check_failed" => "admin.imp.reason_ai_budget_check_failed",
+        _ => return escape_html(code),
+    };
+    r.t(key)
 }
 
 pub(crate) async fn show_storage(

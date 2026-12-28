@@ -54,10 +54,18 @@ impl Pipeline {
                 ParseOutcome::Meta(Box::new(template.parse(&template_input)))
             }
             crate::domain::importer::ParserMode::Ai => {
-                if !ai_consented {
-                    // Configuration state, not a content verdict: defer so the
-                    // publication is imported once the admin enables AI.
+                if !ctx.source.allow_ai {
+                    // Per-source consent not granted: defer so the publication
+                    // imports once the owner allows AI on this source.
                     return ParseOutcome::Defer("ai_not_consented".to_string());
+                }
+                if !ctx.settings.ai_enabled {
+                    // Instance-wide AI switch is off (Modules -> Importer ->
+                    // AI provider): distinct from per-source consent.
+                    return ParseOutcome::Defer("ai_disabled".to_string());
+                }
+                if self.ai_provider.is_none() {
+                    return ParseOutcome::Defer("ai_not_configured".to_string());
                 }
                 self.run_ai(ctx, &primary.text).await
             }
