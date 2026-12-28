@@ -50,7 +50,7 @@ sqlite3 /safe/backup/location/rustdepot.db \
   "SELECT (SELECT COUNT(*) FROM materials), (SELECT COUNT(*) FROM categories), (SELECT COUNT(*) FROM users);"
 ```
 
-Rehearse the restore procedure with a copy of real data before you need it. The deployment guide's checklist (`deploy/pterodactyl/README.md`, "Not yet verified") also asks for a rehearsed backup/restore.
+Rehearse the restore procedure with a copy of real data before you need it. The deployment guide's checklist (`deploy/pterodactyl/README.md`, "Verification status") also asks for a rehearsed backup/restore.
 
 ## What is NOT backed up
 

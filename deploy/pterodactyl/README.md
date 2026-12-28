@@ -24,9 +24,9 @@ These sources were used for format and lifecycle research. No third-party script
 
 ## Import and first run
 
-1. Publish a tag such as `v0.1.0` and wait for the tag-triggered release workflow to finish. The release must contain both architecture tarballs and their `.tar.gz.sha256` files. The egg does not compile Rust on the server.
+1. Ensure a release exists (for example, `v0.3.7` or the latest stable release) with both architecture tarballs and their `.tar.gz.sha256` files. When deploying from a fork, publish a tag and wait for the tag-triggered release workflow to finish. The egg does not compile Rust on the server.
 2. In the Pterodactyl admin area, open the nest/egg management page, choose **Import Egg**, and select `egg.json`.
-3. Create a server with the imported **RustDepot** egg. Select **Debian 12 (Bookworm) — recommended** (or another listed Debian/Ubuntu Yolks image) as the runtime image. Do not select an Alpine image: the binary is glibc-linked, not musl/static.
+3. Create a server with the imported **RustDepot** egg. Select **Debian 12 (Bookworm) — recommended** (`ghcr.io/pterodactyl/yolks:debian`) as the runtime image. Do not select an Alpine image: the binary is glibc-linked, not musl/static.
 4. Fill in `BOT_TOKEN` and `OWNER_ID`. Review `GITHUB_REPOSITORY`, `AUTO_UPDATE`, `APP_VERSION`, and `DATA_DIR` using the table below. No application allocation is used by long polling.
 5. Run the panel installation action and inspect its console output. A successful installation verifies the tarball with `sha256sum -c`, installs `rustdepot`, `start.sh`, and the actual release tag in `.rustdepot-version`.
 6. Start the server. The Egg runs `bash /home/container/start.sh`. With the default `AUTO_UPDATE=1` and `APP_VERSION=latest`, startup resolves the latest stable tag and ensures that tag is installed before launching the bot.
@@ -51,7 +51,7 @@ docker run --rm --entrypoint bash ghcr.io/pterodactyl/yolks:debian \
 Pterodactyl Wings runs the installation script in a temporary install container while the runtime working directory is `/home/container`. After validating `DATA_DIR`/`PANEL_SPOOL` and verifying the release SHA-256, the Egg installer decodes the Base64-embedded, synchronized `start.sh` into a temp directory, atomically installs `rustdepot`, `.rustdepot-version`, and `start.sh` under `/home/container`, and then atomically stages all three files into the `/mnt/server` spool when it exists.
 - It refuses to use `DATA_DIR`, or a directory inside `DATA_DIR`, as either an installation workspace or panel spool. It never deletes or copies the data directory.
 
-This dual-path behavior still requires verification on the target panel version; see **Not yet verified** below.
+Egg installation and startup have been verified on a live `x86_64` Pterodactyl server with `v0.3.7`; see **Verification status** below for what has been tested on real hardware versus automated CI.
 
 ## Variables
 
@@ -115,7 +115,8 @@ official eggs in `pterodactyl/game-eggs` and `pelican-eggs/eggs`:
   Pelican-only marker.
 - **`author` must be email-shaped** (`'author' => 'required|string|email'` in
   `app/Models/Egg.php`, enforced on every model save). This egg uses the repository
-  owner's GitHub noreply address; change it to your own contact address if you fork.- **`config.files` / `config.startup` / `config.logs` are JSON-encoded strings, not
+  owner's GitHub noreply address; change it to your own contact address if you fork.
+- **`config.files` / `config.startup` / `config.logs` are JSON-encoded strings, not
   objects.** The model columns are `string|null` with a `nullable|json` validation rule
   (Laravel's `json` rule requires a valid JSON *string*), the exporter emits the raw
   column values, and the panel `json_decode`s them at runtime. Every official egg uses
@@ -254,27 +255,36 @@ Create the backup destination first and protect it with appropriate permissions.
 3. If restoring a file-level copy, restore the database and its WAL/SHM sidecar files as a consistent set. An online `.backup` produces a consistent database file on its own.
 4. Start the bot and verify the restored catalog before resuming normal use.
 
-## Not yet verified
+## Verification status
 
-**This egg and these scripts have NOT been tested in a live Pterodactyl panel or on a live Wings node. No live-panel compatibility is claimed.** Source inspection and local syntax checks cannot prove panel behavior, signal delivery, release availability, or hardware compatibility.
+### Live Pterodactyl deployment (`x86_64`)
 
-An operator must manually verify at least all of the following before production use:
+The Egg (`egg.json`) has been verified on a real Pterodactyl server with **RustDepot `v0.3.7`** and **`ghcr.io/pterodactyl/yolks:debian`** on `x86_64`:
 
-- [ ] `egg.json` imports into the exact target panel version without validation errors, and the exported startup, variables, image choices, and `^SIGTERM` stop setting match the intended configuration.
-- [ ] After start, the panel status changes from "Starting" to "Running" when the `RUSTDEPOT_READY` marker line appears in the console.
-- [ ] Installation on a real panel completes on x86_64, including the `/home/container` and `/mnt/server` path behavior, architecture detection, downloads, checksum verification, and version-state contents.
-- [ ] Installation on a real panel completes on ARM64; separately test on real ARM64 hardware rather than relying only on emulation.
-- [ ] The selected official Debian Yolks image actually contains Bash, curl, tar, gzip, and `sha256sum`, and the glibc-linked binary starts.
-- [ ] The bot starts with a real test token and communicates with Telegram using long polling without any inbound application port.
-- [ ] With a supporting Telegram client, verify actual Rich Message rendering: embedded banner upload, two-column rich buttons, custom emoji, localized greeting/footer links, language switching, and same-message banner edits. Verify classic fallback separately; mock HTTP tests do not prove client rendering.
-- [ ] Deliberately invalidate a cached embedded-banner `file_id` and verify eviction plus embedded-byte retry; restore a DB copy under a different bot and verify that foreign cache entries are not reused.
-- [ ] Stop through the panel delivers SIGTERM to the bot (not merely to a wrapper), allows graceful shutdown, and does not require a forced kill.
-- [ ] Restart preserves the catalog and settings in `DATA_DIR`.
-- [ ] `AUTO_UPDATE=0` performs no network request and starts the existing binary; a missing binary produces the documented error.
-- [ ] `APP_VERSION=latest` updates to a newer stable release, while an exact `APP_VERSION=vX.Y.Z` tag installs and retains that pinned version.
-- [ ] The live-server upgrade flow preserves `DATA_DIR` and results in the intended new binary and state tag.
-- [ ] GitHub API/download failure and a deliberately corrupted checksum both produce warnings and start the previous working binary without changing data.
-- [ ] Atomic replacement succeeds on the panel's actual storage filesystem, and temporary files are cleaned up.
-- [ ] Backup and restore procedures are rehearsed with a copy of real data.
+- [x] Release binary installation and startup via the Egg.
+- [x] Compatibility with `GLIBC 2.28`.
+- [x] SQLite database initialization.
+- [x] Telegram long polling startup (outbound HTTPS only, no inbound application port).
+- [x] Graceful shutdown on `SIGTERM` and clean restart.
+- [x] Idle memory usage measured at approximately **4.13 MiB RAM**.
 
-The Yolks Dockerfiles were inspected during research, but the Docker daemon available in the authoring environment was not running, so the image command shown above could not be executed here. The systemd and plain Docker examples also require validation in the operator's environment.
+### Automated release CI (`x86_64` and `ARM64`)
+
+On every release tag, `.github/workflows/release.yml` automatically verifies both Linux targets (`x86_64-unknown-linux-gnu` on `ubuntu-22.04` and `aarch64-unknown-linux-gnu` on `ubuntu-22.04-arm`):
+
+- Builds with `cargo zigbuild --release --locked --target "${TARGET}.2.28"`.
+- Checks the maximum required `GLIBC_*` symbol version with `readelf -V` and fails if it exceeds `2.28`.
+- Packages `rustdepot` and `LICENSE` into `.tar.gz` with a matching `.sha256` checksum.
+- Runs a container smoke test in `ghcr.io/pterodactyl/yolks:debian` verifying `ldd` linking, SQLite database creation, and startup reaching the bot runtime.
+
+### Remaining manual checks
+
+The following scenarios were not part of the `x86_64` `v0.3.7` live server check or require separate operator validation:
+
+- [ ] Real Pterodactyl panel deployment on **ARM64** hardware (automated CI currently smoke-tests `aarch64` in `ghcr.io/pterodactyl/yolks:debian`, not inside a live ARM64 panel/Wings node).
+- [ ] `AUTO_UPDATE=0` offline startup (no network request; missing binary exits with the documented error).
+- [ ] `APP_VERSION=latest` upgrade to a newer stable release, pinned `APP_VERSION=vX.Y.Z` retention/downgrade, and preservation of `DATA_DIR` across upgrades.
+- [ ] Fallback to the previous working binary on GitHub API failure, download failure, or corrupted checksum.
+- [ ] Rehearsing backup and restore with a copy of real data, stale embedded-banner `file_id` eviction, and cross-bot restore behavior.
+- [ ] With a supporting Telegram client, verifying actual Rich Message rendering (embedded banner upload, two-column rich buttons, custom emoji, localized greeting/footer links, language switching, and same-message banner edits) and classic fallback.
+- [ ] Validating the standalone `systemd` and plain Docker examples in the target environment.

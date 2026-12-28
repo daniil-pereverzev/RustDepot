@@ -75,12 +75,12 @@ Open your bot in Telegram. Send **`/start`** to see the catalog, then **`/admin`
 
 [**View the Egg**](deploy/pterodactyl/egg.json) · [Installation guide](deploy/pterodactyl/README.md) · [Linux builds](https://github.com/daniil-pereverzev/RustDepot/releases)
 
-Once a stable Linux build is available, import the Egg, create a server and set `BOT_TOKEN` and `OWNER_ID`. The installer fetches the binary for **x86-64** or **ARM64**. Use a glibc image such as Debian or Ubuntu.
+Import the Egg, create a server and set `BOT_TOKEN` and `OWNER_ID`. The installer fetches the prebuilt binary for **x86-64** or **ARM64**. Use the included `ghcr.io/pterodactyl/yolks:debian` image (GLIBC >= 2.28); Alpine/musl images are not compatible.
 
 With `AUTO_UPDATE=1` and `APP_VERSION=latest`, the startup script checks for updates **when you restart the server**. Set `APP_VERSION` to a release tag to pin a version.
 
 > [!NOTE]
-> Live Telegram and Pterodactyl checks are still pending. Review the [deployment checklist](deploy/pterodactyl/README.md) before using the Egg in production.
+> The Pterodactyl Egg has been verified on a live **x86_64** server with **RustDepot v0.3.7** and `ghcr.io/pterodactyl/yolks:debian` (installation and startup, GLIBC 2.28 compatibility, SQLite initialization, Telegram long polling, clean `SIGTERM` shutdown and restart, ~4.13 MiB RAM at idle). Automated release CI checks GLIBC `<= 2.28` and smoke-tests both `x86_64` and `ARM64` binaries in the same Yolks image; live **ARM64** panel deployment remains unverified. See [verification status](deploy/pterodactyl/README.md#verification-status) for details.
 
 <details>
 <summary><strong>Configuration and backups</strong></summary>
