@@ -193,20 +193,39 @@ treated as untrusted data throughout.
 - `UNIQUE(source_id, source_message_id)` on `import_items` is the
   idempotency backbone: re-imports never create duplicate materials.
 - Albums (messages sharing a Telegram `grouped_id`) are buffered until
-  complete — even across fetch batches — and imported as **one** material
-  with all members' files; other members are marked `album_merged`.
+  complete — even across fetch batches and raw-scan boundaries — and
+  imported as **one** material with all members' files; other members are
+  marked `album_merged`. End-of-history comes from the source's explicit
+  `has_more` flag, never from the number of topic-matching messages.
 - Each group commits atomically: draft + item rows + high-water mark in one
   transaction. A crash before the commit repeats the group; a crash after it
   never repeats completed work.
+- Attachment file records (SHA-256, safety verdict, uploaded bot
+  `file_id`) are persisted **eagerly**, each in its own transaction, keyed
+  by (item, source message, attachment index). A retry after a crash
+  reuses already-uploaded references instead of uploading duplicates into
+  the storage chat (tested). The remaining orphan window is the single
+  upload HTTP call itself: a crash after Telegram accepted the upload but
+  before the record commit can leave one unreferenced storage message.
+- The high-water mark advances past everything scanned in a batch,
+  including non-matching messages, so a dormant topic's history is not
+  re-scanned every run. Safety: the advance happens only when no fetched
+  message is still unregistered in the album buffer, and a group that
+  fails **before** its rows were registered aborts the whole run (a later
+  group's unconditional progress write could otherwise skip it permanently).
 - On restart, the fetch window resumes at the oldest unprocessed message
   (`pending` or `failed` with attempts left, max 3 attempts), so interrupted
   imports continue without losing progress. Runs left `running` by a crash
-  are marked `interrupted` at the next module start.
+  are marked `interrupted` at the next module start; a panicking run task
+  is isolated, unregisters itself and marks its run row failed (tested).
 - **Source edits never overwrite the catalog**: an imported item whose
   source content changed is flagged `source_edited` and the material —
-  including manual admin edits — is left untouched (tested).
+  including manual admin edits — is left untouched (tested). The content
+  hash covers every album member's text, not only the caption's.
 - FloodWait is honored with bounded, cancel-aware backoff; access loss and
-  session revocation fail the run with a recorded reason.
+  session revocation fail the run with a recorded reason. Topic existence
+  is verified at run start (`GetForumTopicsById`), so a deleted topic fails
+  loudly instead of importing nothing forever.
 
 ## Schedules
 
@@ -215,9 +234,12 @@ from the previous run's finish), **daily** (HH:MM UTC). The scheduler is one
 lightweight task per module instance (15 s tick); due runs launch through
 the run controller which enforces one run per source and a global
 concurrency bound (2). Manual runs work on any source; scheduled runs only
-on enabled ones. Stopping the module cancels the scheduler and all
-in-flight runs (grace period, then abort); re-enabling starts exactly one
-new scheduler (tested).
+on enabled ones. Stopping the module cancels the scheduler (abort + awaited
+termination) and all in-flight runs (grace period, then abort + awaited
+termination); a stopping run keeps its registry entry until its task has
+fully exited, so a concurrent start can never overlap with a dying run, and
+concurrent stops wait for each other instead of reopening the source
+(tested). Re-enabling starts exactly one new scheduler (tested).
 
 ## Admin UI
 
@@ -233,6 +255,10 @@ Owner-only throughout (entry-point action list, handler check, service
 - **Drafts**: imported items opening the existing material card;
 - **Errors**: items with notes/errors (`source_edited`, rejections, AI
   failures);
+- **Retry**: a ↻ button on failed/skipped items (and on imported items
+  whose material was deleted) resets the item to pending with a fresh
+  attempt budget; items linked to a live material are never reset —
+  delete the material first if a re-import is intended;
 - **AI provider**: enable, model, budget, request cap, today's usage;
 - **Field aliases**: view/edit/reset the template alias map;
 - **Statistics**: source/run/item counters and AI usage.
@@ -257,8 +283,11 @@ database. The Pterodactyl egg exposes the three variables as optional.
   imported files are re-uploaded to the storage chat at import time).
 - Source edits after import are flagged, not auto-applied (by design, to
   protect manual edits).
-- Attachment content changes with identical name/size are not detected by
-  the cheap content hash (per-file SHA-256 is recorded at import time).
+- Attachment content changes with identical name/mime/size are not
+  detected by the cheap group content hash (per-file SHA-256 is recorded
+  at import time); the upload-reuse path relies on the same hash, so such
+  a replacement would reuse the previous file reference. The recorded
+  size is re-checked against the current `max_file_bytes` on reuse.
 - Daily schedules missed while the bot was off are skipped (next occurrence
   is scheduled); interval schedules catch up once after a restart.
 - Forum "General" topic messages carry no explicit topic id; importing the
@@ -268,12 +297,16 @@ database. The Pterodactyl egg exposes the three variables as optional.
 
 ## Verification
 
-Automated (this repo): 100+ unit/integration tests with mock Telegram API
+Automated (this repo): 250+ unit/integration tests with mock Telegram API
 (wiremock), mock MTProto source, mock uploader and mock AI provider —
-covering dedup, restart resume, albums across batches, cancellation,
-archive attacks, AI consent/invalid-JSON/no-call guarantees, scheduling,
-overlap protection, owner-only authorization, secret redaction, and the
-full existing suite with `--no-default-features`.
+covering dedup, restart resume, albums across batches and raw-scan
+boundaries, sparse topic filters, cancellation, archive attacks, AI
+consent/invalid-JSON/no-call guarantees, upload reuse after a mid-group
+failure, scheduling, overlap protection, stop/start races, concurrent
+stops, panic isolation, owner-only authorization, the admin retry flow,
+secret redaction, and the full existing suite with
+`--no-default-features`. All five CI feature combinations compile and
+test clean; `cargo deny` passes.
 
 **Manual checks still required** (not claimed as done):
 
