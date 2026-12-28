@@ -2,7 +2,7 @@
 
 RustDepot is a self-hosted Telegram file catalog bot written in Rust. It uses Telegram **long polling**, so it needs outbound HTTPS access only: no inbound application port, domain, or HTTPS server is required.
 
-The release binary is glibc-linked. TLS is provided by rustls/aws-lc-rs and SQLite is bundled into the binary. **Alpine/musl images are not compatible.** The egg therefore offers glibc-based Debian and Ubuntu Yolks images.
+The release binary is glibc-linked. TLS is provided by rustls/aws-lc-rs and SQLite is bundled into the binary. **Alpine/musl images are not compatible.** The egg offers the official Debian Yolks runtime image, which includes Bash for the one-line startup command and glibc for the release binary.
 
 ## References consulted and licenses
 
@@ -28,8 +28,8 @@ These sources were used for format and lifecycle research. No third-party script
 2. In the Pterodactyl admin area, open the nest/egg management page, choose **Import Egg**, and select `egg.json`.
 3. Create a server with the imported **RustDepot** egg. Select **Debian 12 (Bookworm) — recommended** (or another listed Debian/Ubuntu Yolks image) as the runtime image. Do not select an Alpine image: the binary is glibc-linked, not musl/static.
 4. Fill in `BOT_TOKEN` and `OWNER_ID`. Review `GITHUB_REPOSITORY`, `AUTO_UPDATE`, `APP_VERSION`, and `DATA_DIR` using the table below. No application allocation is used by long polling.
-5. Run the panel installation action and inspect its console output. A successful installation verifies the tarball with `sha256sum -c`, installs `rustdepot`, and records the actual release tag in `.rustdepot-version`.
-6. Start the server. With the default `AUTO_UPDATE=1` and `APP_VERSION=latest`, startup resolves the latest stable tag and ensures that tag is installed before launching the bot.
+5. Run the panel installation action and inspect its console output. A successful installation verifies the tarball with `sha256sum -c`, installs `rustdepot`, `start.sh`, and the actual release tag in `.rustdepot-version`.
+6. Start the server. The Egg runs `bash /home/container/start.sh`. With the default `AUTO_UPDATE=1` and `APP_VERSION=latest`, startup resolves the latest stable tag and ensures that tag is installed before launching the bot.
 
 ### Application assets and Telegram compatibility
 
@@ -48,10 +48,7 @@ docker run --rm --entrypoint bash ghcr.io/pterodactyl/yolks:debian \
 
 ### Panel install and runtime paths
 
-Pterodactyl Wings runs the installation script in a temporary install container while the runtime working directory is `/home/container`. Where exactly persistent files must be placed varies by panel/wings version, so the inline installer defensively follows both layouts:
-
-- It installs to the required `/home/container/rustdepot` and writes `/home/container/.rustdepot-version`.
-- When `/mnt/server` exists, it also copies **only** those two files to that panel spool so the panel can transfer them to persistent server storage.
+Pterodactyl Wings runs the installation script in a temporary install container while the runtime working directory is `/home/container`. The Egg installer writes the Base64-embedded, synchronized `start.sh` to `/mnt/server`, installs `rustdepot`, `start.sh`, and `.rustdepot-version` under `/home/container`, then stages all three files in the `/mnt/server` spool when it exists.
 - It refuses to use `DATA_DIR`, or a directory inside `DATA_DIR`, as either an installation workspace or panel spool. It never deletes or copies the data directory.
 
 This dual-path behavior still requires verification on the target panel version; see **Not yet verified** below.
@@ -82,7 +79,7 @@ Version comparison is a tag-string comparison, not semantic-version ordering.
 
 ## Start-time update mechanism
 
-Updates happen **only** in the inline egg startup command or standalone `start.sh`, immediately before `exec ./rustdepot`. The Telegram bot never manages its own updates. There is no Pterodactyl API integration, background update loop, supervisor process, or automatic restart logic.
+Updates happen **only** in the Egg-installed `start.sh` or the standalone `start.sh`, immediately before `exec ./rustdepot`. The Egg startup field is exactly `bash /home/container/start.sh`. The Telegram bot never manages its own updates. There is no Pterodactyl API integration, background update loop, supervisor process, or automatic restart logic.
 
 For an available update, the scripts:
 
@@ -161,7 +158,7 @@ export APP_VERSION=latest
 ./start.sh
 ```
 
-`install.sh` is idempotent: it replaces only `rustdepot` and `.rustdepot-version`. Set `INSTALL_DIR` to choose another destination. Do not set `INSTALL_DIR` to `DATA_DIR` or to a directory inside it.
+`install.sh` is idempotent: it replaces `rustdepot`, `.rustdepot-version`, and the adjacent `start.sh`. Set `INSTALL_DIR` to choose another destination. Do not set `INSTALL_DIR` to `DATA_DIR` or to a directory inside it.
 
 For a generic Bash egg, place `install.sh` and `start.sh` in the server directory, use `bash ./install.sh` as the installation command and `bash ./start.sh` as the startup command, and provide the same environment variables. The generic runtime image must already contain the tools listed above because installation-container packages do not persist.
 
@@ -267,7 +264,7 @@ An operator must manually verify at least all of the following before production
 - [ ] After start, the panel status changes from "Starting" to "Running" when the `RUSTDEPOT_READY` marker line appears in the console.
 - [ ] Installation on a real panel completes on x86_64, including the `/home/container` and `/mnt/server` path behavior, architecture detection, downloads, checksum verification, and version-state contents.
 - [ ] Installation on a real panel completes on ARM64; separately test on real ARM64 hardware rather than relying only on emulation.
-- [ ] The selected Yolks runtime image actually contains Bash, curl, tar, gzip, and `sha256sum`, and the glibc-linked binary starts on both Debian and Ubuntu choices.
+- [ ] The selected official Debian Yolks image actually contains Bash, curl, tar, gzip, and `sha256sum`, and the glibc-linked binary starts.
 - [ ] The bot starts with a real test token and communicates with Telegram using long polling without any inbound application port.
 - [ ] With a supporting Telegram client, verify actual Rich Message rendering: embedded banner upload, two-column rich buttons, custom emoji, localized greeting/footer links, language switching, and same-message banner edits. Verify classic fallback separately; mock HTTP tests do not prove client rendering.
 - [ ] Deliberately invalidate a cached embedded-banner `file_id` and verify eviction plus embedded-byte retry; restore a DB copy under a different bot and verify that foreign cache entries are not reused.

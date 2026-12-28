@@ -6,7 +6,7 @@
 #   INSTALL_DIR=/opt/rustdepot APP_VERSION=v0.1.0 ./install.sh
 #
 # Optional environment:
-#   INSTALL_DIR         Destination for rustdepot and .rustdepot-version (default: current directory).
+#   INSTALL_DIR         Destination for rustdepot, start.sh, and version state (default: current directory).
 #   GITHUB_REPOSITORY   GitHub owner/repository (default: daniil-pereverzev/RustDepot).
 #   APP_VERSION         "latest" or an exact release tag such as v0.1.0 (default: latest).
 #   DATA_DIR            Runtime data directory (default: ./data). Never used as an install workspace.
@@ -20,6 +20,7 @@ GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-daniil-pereverzev/RustDepot}"
 APP_VERSION="${APP_VERSION:-latest}"
 DATA_DIR="${DATA_DIR:-./data}"
 PANEL_SPOOL="${PANEL_SPOOL:-}"
+START_SCRIPT_SOURCE="${START_SCRIPT_SOURCE:-$(dirname -- "${BASH_SOURCE[0]}")/start.sh}"
 
 # Install only missing utilities. Panel installation containers run as root;
 # standalone users need root only when packages actually have to be installed.
@@ -136,6 +137,11 @@ chmod +x "${TMP_DIR}/rustdepot"
 mv -f "${TMP_DIR}/rustdepot" "${INSTALL_DIR}/rustdepot"
 printf '%s\n' "$INSTALLED_VERSION" > "${TMP_DIR}/.rustdepot-version"
 mv -f "${TMP_DIR}/.rustdepot-version" "${INSTALL_DIR}/.rustdepot-version"
+if [ ! -f "$START_SCRIPT_SOURCE" ]; then
+    printf 'ERROR: start.sh is missing at %s.\n' "$START_SCRIPT_SOURCE" >&2
+    exit 1
+fi
+install -m 0755 "$START_SCRIPT_SOURCE" "${INSTALL_DIR}/start.sh"
 
 # Pterodactyl install containers persist /mnt/server, while the runtime uses
 # /home/container. When requested, copy only these two files to that spool.
@@ -156,12 +162,14 @@ if [ -n "$PANEL_SPOOL" ] && [ -d "$PANEL_SPOOL" ]; then
         PANEL_TMP_DIR="$(mktemp -d "${PANEL_SPOOL_ABS}/.rustdepot-panel.XXXXXX")"
         cp -f -- "${INSTALL_DIR}/rustdepot" "${PANEL_TMP_DIR}/rustdepot"
         cp -f -- "${INSTALL_DIR}/.rustdepot-version" "${PANEL_TMP_DIR}/.rustdepot-version"
+        cp -f -- "${INSTALL_DIR}/start.sh" "${PANEL_TMP_DIR}/start.sh"
         chmod +x "${PANEL_TMP_DIR}/rustdepot"
         mv -f -- "${PANEL_TMP_DIR}/rustdepot" "${PANEL_SPOOL_ABS}/rustdepot"
         mv -f -- "${PANEL_TMP_DIR}/.rustdepot-version" "${PANEL_SPOOL_ABS}/.rustdepot-version"
+        mv -f -- "${PANEL_TMP_DIR}/start.sh" "${PANEL_SPOOL_ABS}/start.sh"
         rm -rf -- "$PANEL_TMP_DIR"
         PANEL_TMP_DIR=""
-        printf 'Copied only the binary and version state to panel spool %s.\n' "$PANEL_SPOOL_ABS"
+        printf 'Copied the binary, version state, and start.sh to panel spool %s.\n' "$PANEL_SPOOL_ABS"
     fi
 fi
 

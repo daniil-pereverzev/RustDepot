@@ -1,17 +1,6 @@
-#!/usr/bin/env bash
-# Start RustDepot from the directory containing this script and the binary.
-#
-# Usage:
-#   BOT_TOKEN=... OWNER_ID=... ./start.sh
-#
-# AUTO_UPDATE=0 disables all network update logic. With AUTO_UPDATE=1,
-# APP_VERSION=latest tracks the latest stable tag and APP_VERSION=vX.Y.Z pins
-# that exact tag. Updates run only here, at start time, never in the background.
-# The egg embeds this same logic with /home/container as the working directory.
-#
-# Deliberately no "set -e": an update failure must not prevent the existing
-# binary from starting. Every update error is handled explicitly instead.
-
+#!/bin/bash
+# RustDepot start-time updater and launcher. No background update processes.
+# Update failures fall back to the existing binary; the final exec delivers SIGTERM to the bot.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 1
