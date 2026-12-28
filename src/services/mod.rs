@@ -11,6 +11,7 @@ pub mod emoji;
 pub mod importer;
 pub mod localization;
 pub mod materials;
+pub mod modules;
 pub mod settings;
 pub mod stats;
 pub mod statuses;

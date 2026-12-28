@@ -8,7 +8,7 @@ use telers::types::InlineKeyboardMarkup;
 use telers::utils::keyboard::InlineKeyboardBuilder;
 
 use super::{Kb, cb};
-use crate::domain::importer::{ImportItem, ImportRun, ImportSource, ScheduleValue};
+use crate::domain::importer::{ImportItem, ImportRun, ImportSource, ItemStatus, ScheduleValue};
 use crate::modules::ModuleStatus;
 use crate::services::catalog::Page;
 use crate::services::importer::ImporterSettings;
@@ -325,6 +325,7 @@ impl Kb<'_> {
         op: &str,
     ) -> InlineKeyboardMarkup {
         let mut builder = InlineKeyboardBuilder::new();
+        let sid = id_str(source_id);
         for item in items {
             let status = self
                 .r
@@ -337,9 +338,21 @@ impl Kb<'_> {
                 Some(material_id) => cb("a_mat", &[&id_str(material_id)]),
                 None => "rd.noop".to_string(),
             };
-            builder = builder.row([self.plain(label, callback)]);
+            let mut row = vec![self.plain(label, callback)];
+            // Explicit admin retry: failed/skipped items and imported items
+            // whose material was deleted (never a live linked material).
+            // Callback budget: op + 2 args (codec MAX_ARGS = 3).
+            let retryable = item.status() != ItemStatus::Pending
+                && !(item.status() == ItemStatus::Imported && item.material_id.is_some());
+            if retryable {
+                let iid = id_str(item.id);
+                row.push(self.plain(
+                    self.r.t("admin.imp.retry_button"),
+                    cb("a_imp", &["retry", &iid, &sid]),
+                ));
+            }
+            builder = builder.row(row);
         }
-        let sid = id_str(source_id);
         let pager = self.pager(page, |p| cb("a_imp", &[op, &sid, &p.to_string()]));
         if !pager.is_empty() {
             builder = builder.row(pager);

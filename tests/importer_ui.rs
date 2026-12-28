@@ -369,3 +369,111 @@ async fn owner_delete_source_flow() {
         .unwrap();
     assert!(gone.is_none(), "source deleted");
 }
+
+#[tokio::test]
+async fn dynamic_content_is_html_escaped_in_admin_screens() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    // A hostile chat title (Telegram user content) must not inject HTML
+    // into the owner's admin screens.
+    let source_id = rustdepot::services::importer::create_source(
+        &t.db.pool,
+        OWNER_ID,
+        rustdepot::database::repositories::importer::NewSource {
+            kind: "telegram",
+            chat_id: -100888,
+            chat_title: "<b>evil</b>&\"title\"",
+            chat_username: None,
+            topic_id: None,
+            topic_title: "",
+        },
+    )
+    .await
+    .expect("create source")
+    .id;
+    let mut d = t.dispatcher();
+
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.s.{source_id}")),
+    )
+    .await;
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.del.{source_id}")),
+    )
+    .await;
+
+    let bodies = t.bodies_for("editMessageText").await;
+    let rendered = bodies.last().unwrap();
+    assert!(
+        !rendered.contains("<b>evil</b>"),
+        "raw HTML from a chat title must not reach the message: {rendered}"
+    );
+    assert!(
+        rendered.contains("&lt;b&gt;evil&lt;/b&gt;"),
+        "escaped title expected: {rendered}"
+    );
+}
+
+/// F2: the retry button must pack within the callback codec limits
+/// (op + 2 args) and the dispatch must reset the item end to end.
+#[tokio::test]
+async fn owner_retry_button_resets_failed_item() {
+    let t = setup_bot().await;
+    t.mock_common().await;
+    let mut d = t.dispatcher();
+    let source_id = create_source(&t, -100950).await;
+
+    // A failed item with an exhausted attempt budget.
+    let item_id = {
+        let mut conn = t.db.conn().await;
+        let (item, _) =
+            rustdepot::database::repositories::importer::ItemRepo::get_or_create_pending(
+                &mut conn, source_id, 77, 0, "sha",
+            )
+            .await
+            .expect("item");
+        for _ in 0..3 {
+            rustdepot::database::repositories::importer::ItemRepo::set_failed(
+                &mut conn, item.id, "boom", "sha",
+            )
+            .await
+            .expect("fail");
+        }
+        item.id
+    };
+
+    // The errors screen shows a PACKED retry button (not rd.noop).
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.errs.{source_id}.0")),
+    )
+    .await;
+    let bodies = t.bodies_for("editMessageText").await;
+    let last = bodies.last().unwrap();
+    assert!(
+        last.contains(&format!("rd.a_imp.retry.{item_id}.{source_id}")),
+        "retry button packed within codec limits: {last}"
+    );
+    // The retry callback itself must parse within the codec limits (op+2
+    // args); a noop fallback would make the button dead.
+    let parsed = rustdepot::bot::callback::parse(&format!("rd.a_imp.retry.{item_id}.{source_id}"))
+        .expect("retry callback parses");
+    assert_eq!(parsed.arg_str(0), Some("retry"));
+    assert_eq!(parsed.arg_i64(1), Some(item_id));
+    assert_eq!(parsed.arg_i64(2), Some(source_id));
+
+    // Tapping it resets the item to pending with a fresh attempt budget.
+    t.feed(
+        &mut d,
+        &callback_update(OWNER_ID, &format!("rd.a_imp.retry.{item_id}.{source_id}")),
+    )
+    .await;
+    let mut conn = t.db.conn().await;
+    let item = rustdepot::database::repositories::importer::ItemRepo::require(&mut conn, item_id)
+        .await
+        .expect("item");
+    assert_eq!(item.status().as_str(), "pending");
+    assert_eq!(item.attempts, 0);
+}

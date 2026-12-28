@@ -379,5 +379,7 @@
   "admin.imp.stat_sources": "Джерел: {n}",
   "admin.imp.stat_runs": "Усього запусків: {n}",
   "admin.imp.stat_items": "{status}: {n}",
+  "admin.imp.retry_button": "↻ Повторити",
+  "admin.imp.retried_notice": "Елемент поставлено в чергу на повторний імпорт за наступного запуску.",
   "admin.imp.saved": "Збережено."
 }

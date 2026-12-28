@@ -379,5 +379,7 @@
   "admin.imp.stat_sources": "Sources: {n}",
   "admin.imp.stat_runs": "Runs total: {n}",
   "admin.imp.stat_items": "{status}: {n}",
+  "admin.imp.retry_button": "↻ Retry",
+  "admin.imp.retried_notice": "Item queued for re-import on the next run.",
   "admin.imp.saved": "Saved."
 }
