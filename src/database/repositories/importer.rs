@@ -643,21 +643,41 @@ impl ItemRepo {
         Ok(())
     }
 
-    /// Record that the source message changed after it was imported. The
-    /// item keeps its `imported` status and material link; only the hash and
-    /// a note are updated, so a re-import never touches the (possibly
-    /// hand-edited) catalog material.
-    pub async fn note_source_edit(
-        conn: &mut SqliteConnection,
-        item_id: i64,
-        new_sha256: &str,
-    ) -> Result<()> {
+    /// Reset an imported item whose source message changed so the group is
+    /// reprocessed into a NEW draft material (a new version): the row goes
+    /// back to `pending`, the link to the previous material is cleared (the
+    /// previous material itself is never touched and stays in the catalog),
+    /// and the attempt budget is refreshed. The `source_edited` note stays
+    /// visible until the reprocessing overwrites it.
+    pub async fn reset_for_reimport(conn: &mut SqliteConnection, item_id: i64) -> Result<()> {
         sqlx::query(
-            "UPDATE import_items SET content_sha256 = ?2, error = 'source_edited' \
-             WHERE id = ?1 AND status = 'imported'",
+            "UPDATE import_items SET status = 'pending', material_id = NULL, \
+             error = 'source_edited', attempts = 0, processed_at = NULL WHERE id = ?1",
         )
         .bind(item_id)
-        .bind(new_sha256)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Mark an item as a cross-source duplicate: no new material was created;
+    /// the row links to the EXISTING material with identical content so the
+    /// admin can open it from the items screen.
+    pub async fn set_duplicate(
+        conn: &mut SqliteConnection,
+        item_id: i64,
+        content_sha256: &str,
+        existing_material_id: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE import_items SET status = 'skipped', error = 'duplicate_content', \
+             material_id = ?3, content_sha256 = ?2, attempts = attempts + 1, processed_at = ?4 \
+             WHERE id = ?1",
+        )
+        .bind(item_id)
+        .bind(content_sha256)
+        .bind(existing_material_id)
+        .bind(now_unix())
         .execute(&mut *conn)
         .await?;
         Ok(())

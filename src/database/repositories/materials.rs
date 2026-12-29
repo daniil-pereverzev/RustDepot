@@ -133,6 +133,38 @@ impl MaterialRepo {
         Ok(())
     }
 
+    /// Store the importer's content fingerprint on a material (migration
+    /// 0007). Written inside the import group's commit transaction; hand-
+    /// created materials keep the empty default and never match lookups.
+    pub async fn set_content_fingerprint(
+        conn: &mut SqliteConnection,
+        id: i64,
+        fingerprint: &str,
+    ) -> Result<()> {
+        sqlx::query("UPDATE materials SET content_fingerprint = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(fingerprint)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Find a material by its importer content fingerprint (cross-source
+    /// deduplication). The empty fingerprint never matches: hand-created
+    /// materials and pre-0007 rows keep the default ''.
+    pub async fn find_id_by_fingerprint(
+        conn: &mut SqliteConnection,
+        fingerprint: &str,
+    ) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM materials WHERE content_fingerprint = ?1 AND content_fingerprint != '' \
+             ORDER BY id LIMIT 1",
+        )
+        .bind(fingerprint)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
     pub async fn delete(conn: &mut SqliteConnection, id: i64) -> Result<()> {
         sqlx::query("DELETE FROM materials WHERE id = ?1")
             .bind(id)

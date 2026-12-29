@@ -38,7 +38,12 @@ impl Kb<'_> {
     }
 
     /// Importer overview screen.
-    pub fn importer_overview(&self, enabled: bool, running: bool) -> InlineKeyboardMarkup {
+    pub fn importer_overview(
+        &self,
+        enabled: bool,
+        running: bool,
+        auto_publish: bool,
+    ) -> InlineKeyboardMarkup {
         let mut builder = InlineKeyboardBuilder::new();
         let (key, op) = if enabled {
             ("admin.imp.disable", "off")
@@ -46,6 +51,12 @@ impl Kb<'_> {
             ("admin.imp.enable", "on")
         };
         builder = builder.row([self.plain(self.r.t(key), cb("a_imp", &[op]))]);
+        let autopub_key = if auto_publish {
+            "admin.imp.autopub_on"
+        } else {
+            "admin.imp.autopub_off"
+        };
+        builder = builder.row([self.plain(self.r.t(autopub_key), cb("a_imp", &["aptog"]))]);
         builder =
             builder.row([self.plain(self.r.t("admin.imp.account"), cb("a_imp", &["account"]))]);
         builder =

@@ -9,6 +9,10 @@
 //! Guarantees:
 //! - idempotency: `UNIQUE(source_id, source_message_id)` plus terminal-status
 //!   checks mean a re-import never creates a duplicate material;
+//! - cross-source dedup: a content fingerprint (normalized text + accepted
+//!   file SHA-256s) is stored on every imported material; a group whose
+//!   fingerprint already exists is merged into that material instead of
+//!   creating a duplicate (marked `duplicate_content`);
 //! - restart resume: item rows are written before processing and the fetch
 //!   window restarts at the oldest unprocessed message, so a crash loses no
 //!   progress and repeats no completed work;
@@ -16,17 +20,27 @@
 //!   one message group commit in a single transaction;
 //! - albums: messages sharing a `grouped_id` are processed as ONE logical
 //!   post (one material, files of all members) once the group is complete;
-//! - source edits never overwrite the catalog: an imported item whose source
-//!   text changed is flagged `source_edited` and left untouched;
+//! - source edits create a NEW draft version: an imported item whose source
+//!   text changed is reset for reprocessing, the previous material is left
+//!   untouched, and the new draft always stays unpublished for review;
+//! - publication: clean imports are published automatically when
+//!   `importer.auto_publish` is on (default); materials with rejected
+//!   attachments, edited-source re-imports and payload-less drafts always
+//!   stay unpublished — the review queue for potentially dangerous
+//!   materials is preserved;
+//! - local reserve: accepted originals are additionally stored under
+//!   `DATA_DIR/importer/files` (content-addressed) when a backup directory
+//!   is configured; Telegram remains the only delivery mechanism;
 //! - AI consent: the AI parser runs only when the source allows it, the
 //!   instance enables it, a provider is configured and the daily budget
-//!   allows it; Auto mode never calls AI after a complete template result.
+//!   allows it; Auto mode never calls AI after a complete template result;
+//!   provider unavailability defers the group (run pauses, auto-retry);
 //! - cataloging: missing metadata never skips a material. Neutral titles,
 //!   empty descriptions, the "Not tested" status and the "Other" category
 //!   (or newly created entries reusing the existing hierarchy) fill the
 //!   gaps; AI output never rewrites source content — drafts keep the
-//!   original post text verbatim for admin review, and imports always stay
-//!   unpublished.
+//!   original post text verbatim for admin review, and a post's text is
+//!   additionally preserved as a .txt file when no TXT/MD attachment exists.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,6 +50,7 @@ use sqlx::{Acquire, SqlitePool};
 use tokio_util::sync::CancellationToken;
 
 use crate::database::repositories::importer::{ItemRepo, RunRepo, SourceRepo};
+use crate::database::repositories::materials::MaterialRepo;
 use crate::domain::importer::{
     DESCRIPTION_MAX_CHARS, ImportSource as SourceRow, ItemStatus, RunCounters, RunStatus,
     RunTrigger, TAG_MAX_CHARS, TITLE_MAX_CHARS, VERSION_MAX_CHARS, cap_chars, neutral_title,
@@ -43,14 +58,18 @@ use crate::domain::importer::{
 use crate::domain::now_unix;
 use crate::error::{AppError, Result};
 use crate::modules::importer::attachments::{
-    AttachmentLimits, AttachmentUploader, AttachmentVerdict, inspect_attachment, sha256_hex,
+    AttachmentClass, AttachmentLimits, AttachmentUploader, AttachmentVerdict, classify,
+    inspect_attachment, sha256_hex,
 };
+use crate::modules::importer::backup::LocalBackup;
 use crate::modules::importer::providers::AiProvider;
 use crate::modules::importer::sources::{
-    FetchRequest, ImportSource as SourceClient, SourceError, SourceMessage,
+    FetchRequest, ImportSource as SourceClient, SourceAttachment, SourceError, SourceMessage,
 };
 use crate::services::importer::ImporterSettings;
-use crate::services::materials::{DraftFile, MAX_TAGS_PER_MATERIAL, MaterialDraft};
+use crate::services::materials::{
+    DraftFile, MAX_FILES_PER_MATERIAL, MAX_TAGS_PER_MATERIAL, MaterialDraft,
+};
 
 /// Maximum processing attempts per message before it is left failed.
 pub const MAX_ITEM_ATTEMPTS: i64 = 3;
@@ -113,6 +132,8 @@ pub struct Pipeline {
     sources: HashMap<String, Arc<dyn SourceClient>>,
     uploader: Arc<dyn AttachmentUploader>,
     ai_provider: Option<Arc<dyn AiProvider>>,
+    /// Local reserve store of imported originals; None disables it (tests).
+    backup: Option<LocalBackup>,
     max_attempts: i64,
     fetch_batch: usize,
 }
@@ -130,9 +151,17 @@ impl Pipeline {
             sources: HashMap::new(),
             uploader,
             ai_provider,
+            backup: None,
             max_attempts: MAX_ITEM_ATTEMPTS,
             fetch_batch: FETCH_BATCH,
         }
+    }
+
+    /// Configure the local reserve store of imported originals
+    /// (`DATA_DIR/importer/files` in production).
+    pub fn with_backup(mut self, backup: LocalBackup) -> Self {
+        self.backup = Some(backup);
+        self
     }
 
     /// Register a source implementation under its kind id (e.g. `telegram`).
@@ -469,6 +498,7 @@ impl Pipeline {
 
         // Gate on the primary row: terminal states mean this group was already
         // handled and must never be processed into a second material.
+        let mut is_reimport = false;
         let primary_item = {
             let mut conn = match self.pool.acquire().await {
                 Ok(conn) => conn,
@@ -483,20 +513,37 @@ impl Pipeline {
             match item.status() {
                 ItemStatus::Imported => {
                     if item.content_sha256 != content_hash {
-                        // Source edited after import: flag it, never touch the
-                        // (possibly hand-edited) catalog material.
+                        // A partial album re-fetch also changes the group
+                        // hash; only a COMPLETE group may be treated as an
+                        // edit (reprocessing a subset would duplicate the
+                        // material the album guard exists to prevent).
+                        if let Some(grouped_id) = primary.grouped_id
+                            && !self
+                                .album_group_complete(ctx.source.id, grouped_id, &group)
+                                .await
+                        {
+                            tracing::debug!(
+                                source_id = ctx.source.id,
+                                message_id = primary.id,
+                                "partial album re-fetch; leaving the imported material untouched"
+                            );
+                            return GroupOutcome::AlreadyDone;
+                        }
+                        // Source edited after import: reprocess the group into
+                        // a NEW draft version. The previous material — possibly
+                        // hand-edited by the admin — is never touched and stays
+                        // in the catalog; the new draft always remains
+                        // unpublished for review (auto-publish skips reimports).
                         tracing::debug!(
                             source_id = ctx.source.id,
                             message_id = primary.id,
                             item_id = item.id,
-                            "already imported; source content changed (flagged source_edited)"
+                            "already imported; source content changed (reimport as new draft version)"
                         );
-                        if let Ok(mut conn) = self.pool.acquire().await
-                            && let Err(err) =
-                                ItemRepo::note_source_edit(&mut conn, item.id, &content_hash).await
-                        {
-                            tracing::warn!(%err, item_id = item.id, "failed to note source edit");
+                        if !self.reset_group_for_reimport(ctx.source.id, &group).await {
+                            return GroupOutcome::Failed { registered: true };
                         }
+                        is_reimport = true;
                     } else {
                         tracing::debug!(
                             source_id = ctx.source.id,
@@ -504,8 +551,8 @@ impl Pipeline {
                             item_id = item.id,
                             "group skipped before parse: already imported"
                         );
+                        return GroupOutcome::AlreadyDone;
                     }
-                    return GroupOutcome::AlreadyDone;
                 }
                 ItemStatus::Skipped => {
                     tracing::debug!(
@@ -643,6 +690,12 @@ impl Pipeline {
         let mut extracted_texts: Vec<String> = Vec::new();
         let mut extracted_total_bytes: usize = 0;
         let mut attachment_count = 0usize;
+        // Any rejected attachment keeps the material in the review queue
+        // (auto-publish never applies to it).
+        let mut had_rejections = false;
+        // SHA-256 of every ACCEPTED attachment (content-addressed), the file
+        // half of the cross-source content fingerprint.
+        let mut accepted_hashes: Vec<String> = Vec::new();
         for message in &group {
             for (index, meta) in message.attachments.iter().enumerate() {
                 if ctx.cancel.is_cancelled() {
@@ -650,6 +703,7 @@ impl Pipeline {
                 }
                 attachment_count += 1;
                 if attachment_count > ctx.limits.max_attachments {
+                    had_rejections = true;
                     let record = FileRecord {
                         source_message_id: message.id,
                         attachment_index: index as i64,
@@ -685,6 +739,59 @@ impl Pipeline {
                         .size_bytes
                         .is_none_or(|size| size >= 0 && size as u64 <= ctx.limits.max_file_bytes)
                 {
+                    // Local reserve: a reused upload reference must still have
+                    // its backup copy. When it is missing (record written by a
+                    // pre-backup build, or the file was lost), re-download the
+                    // bytes once and store them under their ACTUAL hash.
+                    if let Some(backup) = &self.backup
+                        && !backup.exists(&prev.sha256, prev.file_name.as_deref()).await
+                    {
+                        match flood_retry(ctx.cancel, || {
+                            ctx.client.download(
+                                ctx.source.chat_id,
+                                message.id,
+                                index,
+                                ctx.limits.max_file_bytes,
+                                ctx.cancel,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(bytes) => {
+                                let actual = sha256_hex(&bytes);
+                                if let Err(err) = backup
+                                    .store(&actual, prev.file_name.as_deref(), &bytes)
+                                    .await
+                                {
+                                    tracing::warn!(%err, "local backup of reused file failed");
+                                    return self
+                                        .fail_group(
+                                            ctx,
+                                            &group,
+                                            &rows,
+                                            max_id,
+                                            &content_hash,
+                                            "local backup failed",
+                                        )
+                                        .await;
+                                }
+                            }
+                            Err(SourceError::Cancelled) => return GroupOutcome::Cancelled,
+                            Err(err) => {
+                                return self
+                                    .fail_group(
+                                        ctx,
+                                        &group,
+                                        &rows,
+                                        max_id,
+                                        &content_hash,
+                                        &err.to_string(),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    accepted_hashes.push(prev.sha256.clone());
                     draft_files.push(DraftFile {
                         file_id: file_id.clone(),
                         file_unique_id: file_unique_id.clone(),
@@ -708,6 +815,7 @@ impl Pipeline {
                 {
                     Ok(bytes) => bytes,
                     Err(SourceError::TooLarge) => {
+                        had_rejections = true;
                         // The bytes never arrived; hash the descriptor so the
                         // record stays deterministic without them.
                         let descriptor = format!(
@@ -743,6 +851,9 @@ impl Pipeline {
                 };
                 let processed = inspect_attachment(meta, &bytes, ctx.limits);
                 let size_bytes = processed.size_bytes;
+                if processed.is_rejected() {
+                    had_rejections = true;
+                }
                 // TXT/MD text feeds the deterministic template parser only,
                 // capped by the TOTAL extraction budget (a group of many text
                 // files must not grow the parser input without bound).
@@ -787,6 +898,27 @@ impl Pipeline {
                                     .await;
                             }
                         };
+                        // Local reserve copy of the ORIGINAL bytes (accepted
+                        // files only), written BEFORE the file record so a
+                        // persisted upload reference implies a backup exists.
+                        if let Some(backup) = &self.backup
+                            && let Err(err) = backup
+                                .store(&processed.sha256, meta.file_name.as_deref(), &bytes)
+                                .await
+                        {
+                            tracing::warn!(%err, "local backup failed");
+                            return self
+                                .fail_group(
+                                    ctx,
+                                    &group,
+                                    &rows,
+                                    max_id,
+                                    &content_hash,
+                                    "local backup failed",
+                                )
+                                .await;
+                        }
+                        accepted_hashes.push(processed.sha256.clone());
                         file_id = Some(uploaded.file_id.clone());
                         file_unique_id = Some(uploaded.file_unique_id.clone());
                         draft_files.push(DraftFile {
@@ -832,7 +964,19 @@ impl Pipeline {
         }
 
         // ---- parsing ----
-        let (meta, origin) = match self.parse_group(ctx, primary, &extracted_texts).await {
+        // The group's original text and attachment file names are computed
+        // before parsing: the AI parser receives the file names and the
+        // source label as additional untrusted context.
+        let original_text = original_group_text(&group);
+        let file_names: Vec<String> = group
+            .iter()
+            .flat_map(|m| m.attachments.iter())
+            .filter_map(|a| a.file_name.clone())
+            .collect();
+        let (meta, origin) = match self
+            .parse_group(ctx, primary, &extracted_texts, &file_names)
+            .await
+        {
             ParseOutcome::Meta(meta, origin) => (meta, origin),
             ParseOutcome::Defer(reason) => {
                 tracing::debug!(
@@ -861,12 +1005,6 @@ impl Pipeline {
         // ---- draft assembly: neutral defaults fill every gap ----
         // Missing title/description/status/category never skips a material:
         // the importer catalogs unstructured content, it does not filter it.
-        let original_text = original_group_text(&group);
-        let file_names: Vec<String> = group
-            .iter()
-            .flat_map(|m| m.attachments.iter())
-            .filter_map(|a| a.file_name.clone())
-            .collect();
         let locale = ctx.settings.default_locale.as_str();
         let title = meta
             .title
@@ -903,6 +1041,124 @@ impl Pipeline {
             .filter(|v| !v.is_empty())
             .map(|v| cap_chars(v, VERSION_MAX_CHARS));
 
+        // ---- original post text as a downloadable .txt file ----
+        // When the post has text but no TXT/MD attachment, the FULL original
+        // text (unlike the description, which is capped at 4000 chars) is
+        // re-uploaded as a .txt file and attached to the material, so users
+        // can download the exact prompt. Skipped when a TXT/MD attachment
+        // already exists or the material's file cap is reached. The synthetic
+        // file is keyed by attachment_index -1 (real indices are >= 0) so a
+        // retry after a crash reuses its upload reference.
+        if !original_text.trim().is_empty()
+            && draft_files.len() < MAX_FILES_PER_MATERIAL
+            && !group
+                .iter()
+                .flat_map(|m| m.attachments.iter())
+                .any(|a| classify(a) == AttachmentClass::Text)
+        {
+            let text_bytes = original_text.trim().as_bytes();
+            let base = crate::modules::importer::backup::sanitize_file_name(&title);
+            let file_name = {
+                let with_ext = if base.to_ascii_lowercase().ends_with(".txt") {
+                    base
+                } else {
+                    format!("{base}.txt")
+                };
+                if with_ext
+                    .trim_matches(|c: char| c == '.' || c.is_whitespace())
+                    .is_empty()
+                {
+                    "post.txt".to_string()
+                } else {
+                    with_ext
+                }
+            };
+            let synth_key = (rows.primary_message_id, -1i64);
+            let reused = if content_unchanged {
+                previous_files.get(&synth_key).and_then(|prev| {
+                    if prev.file_name.as_deref() != Some(file_name.as_str()) {
+                        return None;
+                    }
+                    match (&prev.file_id, &prev.file_unique_id) {
+                        (Some(fid), Some(fuid)) => Some((fid.clone(), fuid.clone())),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
+            let (file_id, file_unique_id) = match reused {
+                Some((fid, fuid)) => (Some(fid), Some(fuid)),
+                None => {
+                    let synth_meta = SourceAttachment {
+                        file_name: Some(file_name.clone()),
+                        mime_type: Some("text/plain".to_string()),
+                        size_bytes: Some(text_bytes.len() as u64),
+                        kind: "document".to_string(),
+                    };
+                    match self
+                        .uploader
+                        .upload(ctx.storage_chat, &synth_meta, text_bytes, ctx.cancel)
+                        .await
+                    {
+                        Ok(uploaded) => (Some(uploaded.file_id), Some(uploaded.file_unique_id)),
+                        Err(_) => {
+                            if ctx.cancel.is_cancelled() {
+                                return GroupOutcome::Cancelled;
+                            }
+                            return self
+                                .fail_group(
+                                    ctx,
+                                    &group,
+                                    &rows,
+                                    max_id,
+                                    &content_hash,
+                                    "upload failed",
+                                )
+                                .await;
+                        }
+                    }
+                }
+            };
+            if let (Some(fid), Some(fuid)) = (&file_id, &file_unique_id) {
+                draft_files.push(DraftFile {
+                    file_id: fid.clone(),
+                    file_unique_id: fuid.clone(),
+                    file_name: Some(file_name.clone()),
+                    mime_type: Some("text/plain".to_string()),
+                    size_bytes: Some(text_bytes.len() as i64),
+                    kind: "document".to_string(),
+                });
+            }
+            let record = FileRecord {
+                source_message_id: rows.primary_message_id,
+                attachment_index: -1,
+                file_name: Some(file_name),
+                mime_type: Some("text/plain".to_string()),
+                size_bytes: Some(text_bytes.len() as i64),
+                sha256: sha256_hex(text_bytes),
+                kind: "document".to_string(),
+                safety: "ok".to_string(),
+                file_id,
+                file_unique_id,
+            };
+            if !self
+                .persist_file_record(rows.primary_item_id, &record)
+                .await
+            {
+                return self
+                    .fail_group(
+                        ctx,
+                        &group,
+                        &rows,
+                        max_id,
+                        &content_hash,
+                        "file record persist failed",
+                    )
+                    .await;
+            }
+        }
+
         // ---- atomic commit: catalog resolution + draft + item rows + mark ----
         // Last cancellation checkpoint before any write: a cancelled run
         // never commits a group (rows stay pending for the next run).
@@ -910,6 +1166,7 @@ impl Pipeline {
             return GroupOutcome::Cancelled;
         }
         let requests = meta.category_requests();
+        let fingerprint = content_fingerprint(&original_text, &accepted_hashes);
         let mut conn = match self.pool.acquire().await {
             Ok(conn) => conn,
             Err(_) => return GroupOutcome::Failed { registered: true },
@@ -918,6 +1175,63 @@ impl Pipeline {
             Ok(tx) => tx,
             Err(_) => return GroupOutcome::Failed { registered: true },
         };
+        // Cross-source dedup INSIDE the transaction: when a material with the
+        // same content fingerprint already exists (from any source), no second
+        // material is created — the group is merged into the existing one and
+        // marked `duplicate_content` with a link to it.
+        match MaterialRepo::find_id_by_fingerprint(&mut tx, &fingerprint).await {
+            Ok(Some(existing_id)) => {
+                let result = async {
+                    ItemRepo::set_duplicate(
+                        &mut tx,
+                        rows.primary_item_id,
+                        &content_hash,
+                        existing_id,
+                    )
+                    .await?;
+                    for message in &group {
+                        if message.id == rows.primary_message_id {
+                            continue;
+                        }
+                        ItemRepo::set_skipped(
+                            &mut tx,
+                            rows.item_id_of(message.id),
+                            "album_merged",
+                            &content_hash,
+                        )
+                        .await?;
+                    }
+                    SourceRepo::set_progress(&mut tx, ctx.source.id, max_id, now_unix()).await?;
+                    Result::Ok(())
+                }
+                .await;
+                if result.is_err() || tx.commit().await.is_err() {
+                    return GroupOutcome::Failed { registered: true };
+                }
+                drop(conn);
+                tracing::debug!(
+                    source_id = ctx.source.id,
+                    message_id = primary.id,
+                    existing_material_id = existing_id,
+                    "group skipped: duplicate of an existing material"
+                );
+                crate::services::audit::log_lossy(
+                    &self.pool,
+                    self.owner_id,
+                    "importer.duplicate_content",
+                    &existing_id.to_string(),
+                    "ok",
+                    &format!("source={} message={}", ctx.source.id, primary.id),
+                )
+                .await;
+                return GroupOutcome::Skipped;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return GroupOutcome::Failed { registered: true };
+            }
+        }
         // Category resolution runs INSIDE the transaction: missing catalog
         // entries are created atomically with the draft (a rolled-back
         // group leaves no orphan categories).
@@ -991,6 +1305,36 @@ impl Pipeline {
                     return GroupOutcome::Failed { registered: true };
                 }
             };
+        // Store the content fingerprint for future cross-source dedup.
+        if MaterialRepo::set_content_fingerprint(&mut tx, material.id, &fingerprint)
+            .await
+            .is_err()
+        {
+            let _ = tx.rollback().await;
+            return GroupOutcome::Failed { registered: true };
+        }
+        // Auto-publish clean imports (default on). The review queue for
+        // potentially dangerous materials is preserved: any rejected
+        // attachment, an edited-source reimport, or a payload-less draft
+        // keeps the material unpublished for admin review.
+        let payload_ok = !draft.files.is_empty()
+            || draft
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty());
+        let auto_published = ctx.settings.auto_publish
+            && !is_reimport
+            && !had_rejections
+            && !draft.category_ids.is_empty()
+            && payload_ok;
+        if auto_published
+            && MaterialRepo::set_published(&mut tx, material.id, true)
+                .await
+                .is_err()
+        {
+            let _ = tx.rollback().await;
+            return GroupOutcome::Failed { registered: true };
+        }
         let write_result = write_imported_rows(
             &mut tx,
             ctx.source.id,
@@ -1010,6 +1354,8 @@ impl Pipeline {
             message_id = primary.id,
             material_id = material.id,
             group_len = group.len(),
+            is_reimport,
+            auto_published,
             "group imported"
         );
         crate::services::audit::log_lossy(
@@ -1018,9 +1364,23 @@ impl Pipeline {
             "importer.material_imported",
             &material.id.to_string(),
             "ok",
-            &format!("source={} message={}", ctx.source.id, primary.id),
+            &format!(
+                "source={} message={} reimport={is_reimport} auto_published={auto_published}",
+                ctx.source.id, primary.id
+            ),
         )
         .await;
+        if auto_published {
+            crate::services::audit::log_lossy(
+                &self.pool,
+                self.owner_id,
+                "importer.material_auto_published",
+                &material.id.to_string(),
+                "ok",
+                "",
+            )
+            .await;
+        }
         GroupOutcome::Imported
     }
 }
@@ -1037,8 +1397,9 @@ pub(crate) enum GroupOutcome {
     },
     AlreadyDone,
     /// Parsing is impossible right now for a non-content reason (AI consent,
-    /// configuration, daily budget). Rows stay pending; the run pauses and
-    /// the next run retries the group automatically.
+    /// configuration, daily budget, provider unavailability). Rows stay
+    /// pending; the run pauses and the next run retries the group
+    /// automatically.
     Deferred(String),
     Cancelled,
 }

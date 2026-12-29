@@ -29,11 +29,24 @@ pub(crate) async fn show_overview(
 ) -> Result<()> {
     let module = module(ctx)?;
     let enabled = app.modules.is_enabled(ImporterModule::id()).await;
+    let settings = service::ImporterSettings::load(&app.pool).await?;
     let r = ctx.renderer();
     let state_key = format!("admin.modules.st.{}", module.state().as_str());
     let mut text = with_notice(r.t("admin.imp.title"), notice);
     text.push_str("\n\n");
     text.push_str(&r.tf("admin.imp.state", &[("state", &r.t(&state_key))]));
+    text.push('\n');
+    text.push_str(&r.tf(
+        "admin.imp.auto_publish",
+        &[(
+            "value",
+            &r.t(if settings.auto_publish {
+                "admin.imp.yes"
+            } else {
+                "admin.imp.no"
+            }),
+        )],
+    ));
     if let Some(error) = module.last_error() {
         text.push('\n');
         text.push_str(&r.tf("admin.imp.last_error", &[("error", &escape_html(&error))]));
@@ -53,7 +66,7 @@ pub(crate) async fn show_overview(
         target,
         View::text(
             text,
-            Some(kb.importer_overview(enabled, module.state().is_active())),
+            Some(kb.importer_overview(enabled, module.state().is_active(), settings.auto_publish)),
         ),
     )
     .await
@@ -596,9 +609,13 @@ fn localize_reason_code(r: &crate::bot::rendering::Renderer<'_>, code: &str) -> 
         "ai_not_consented" => "admin.imp.reason_ai_not_consented",
         "ai_disabled" => "admin.imp.reason_ai_disabled",
         "ai_not_configured" => "admin.imp.reason_ai_not_configured",
+        "ai_unauthorized" => "admin.imp.reason_ai_unauthorized",
+        "ai_rate_limited" => "admin.imp.reason_ai_rate_limited",
+        "ai_provider_unavailable" => "admin.imp.reason_ai_provider_unavailable",
         "ai_budget_exhausted" => "admin.imp.reason_ai_budget_exhausted",
         "ai_request_cap_reached" => "admin.imp.reason_ai_request_cap_reached",
         "ai_budget_check_failed" => "admin.imp.reason_ai_budget_check_failed",
+        "duplicate_content" => "admin.imp.reason_duplicate_content",
         _ => return escape_html(code),
     };
     r.t(key)

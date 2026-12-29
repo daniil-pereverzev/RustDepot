@@ -156,16 +156,18 @@ pub(crate) async fn create_source_from_pick(
         }
         Err(err) => return Err(err),
     };
-    show_source(
-        app,
-        bot,
-        ctx,
-        chat_id,
-        target,
-        source.id,
-        Some(r.t("admin.imp.source_created")),
-    )
-    .await
+    // Requirement: adding a source imports its history right away — start
+    // the first run immediately instead of waiting for a manual tap or a
+    // full schedule interval. When the run cannot start (module busy), the
+    // scheduler's never-run rule still launches it on the next tick.
+    let notice = match module.start_run(source.id) {
+        Ok(()) => r.t("admin.imp.source_created_run"),
+        Err(err) => {
+            tracing::warn!(source_id = source.id, %err, "auto-run on source create failed");
+            r.t("admin.imp.source_created")
+        }
+    };
+    show_source(app, bot, ctx, chat_id, target, source.id, Some(notice)).await
 }
 
 pub(crate) async fn confirm_delete(
@@ -536,6 +538,28 @@ pub(crate) async fn toggle_ai(
     let settings = service::ImporterSettings::load(&app.pool).await?;
     service::set_ai_enabled(&app.pool, ctx.user.id, !settings.ai_enabled).await?;
     show_ai(
+        app,
+        bot,
+        ctx,
+        chat_id,
+        target,
+        Some(ctx.renderer().t("admin.imp.saved")),
+    )
+    .await
+}
+
+/// Toggle auto-publication of clean imported materials (owner-only).
+/// Materials with rejected attachments always stay drafts regardless.
+pub(crate) async fn toggle_auto_publish(
+    app: &AppState,
+    bot: &Bot,
+    ctx: &Ctx,
+    chat_id: i64,
+    target: Target,
+) -> Result<()> {
+    let settings = service::ImporterSettings::load(&app.pool).await?;
+    service::set_auto_publish(&app.pool, ctx.user.id, !settings.auto_publish).await?;
+    show_overview(
         app,
         bot,
         ctx,

@@ -300,6 +300,7 @@ pub fn handle_action<'a>(
         "storset" => Box::pin(prompt_storage_chat(app, bot, ctx, chat_id, target)),
         "storclr" => Box::pin(clear_storage_chat(app, bot, ctx, chat_id, target)),
         "aitog" => Box::pin(toggle_ai(app, bot, ctx, chat_id, target)),
+        "aptog" => Box::pin(toggle_auto_publish(app, bot, ctx, chat_id, target)),
         "aim" => Box::pin(prompt_ai_value(
             app,
             bot,

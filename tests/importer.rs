@@ -740,6 +740,125 @@ async fn migration_0005_survives_populated_0004_database() {
     assert_eq!(total, 4);
 }
 
+/// Migration 0007 (materials.content_fingerprint) must apply cleanly on a
+/// populated 0006 database: existing materials keep the empty default (which
+/// never matches dedup lookups), existing data survives, and the fingerprint
+/// write/lookup round-trips afterwards.
+#[tokio::test]
+async fn migration_0007_survives_populated_0006_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old_dir = dir.path().join("old_migrations");
+    std::fs::create_dir_all(&old_dir).expect("old dir");
+    for name in [
+        "0001_init.sql",
+        "0002_category_banners.sql",
+        "0003_category_icon_preference.sql",
+        "0004_importer.sql",
+        "0005_importer_file_refs.sql",
+        "0006_importer_album_integrity.sql",
+    ] {
+        std::fs::copy(
+            format!("{}/migrations/{name}", env!("CARGO_MANIFEST_DIR")),
+            old_dir.join(name),
+        )
+        .expect("copy migration");
+    }
+    let pool = rustdepot::database::connect_path(&dir.path().join("populated.db"))
+        .await
+        .expect("pool");
+    sqlx::migrate::Migrator::new(old_dir.clone())
+        .await
+        .expect("old migrator")
+        .run(&pool)
+        .await
+        .expect("apply 0001..0006");
+
+    let config = rustdepot::config::Config {
+        bot_token: "123456:test-token".to_string(),
+        owner_id: OWNER_ID,
+        data_dir: dir.path().to_path_buf(),
+        default_locale: "en".to_string(),
+        telegram_api_id: None,
+        telegram_api_hash: None,
+        mistral_api_key: None,
+    };
+    rustdepot::database::seed(&pool, &config)
+        .await
+        .expect("seed");
+
+    // Populate pre-0007 data: a material and an imported item.
+    let mut conn = pool.acquire().await.expect("conn");
+    let material_id: i64 = sqlx::query_scalar(
+        "INSERT INTO materials (title, description, is_published, created_at, updated_at) \
+         VALUES ('Legacy material', 'legacy', 1, 1_700_000_000, 1_700_000_000) \
+         RETURNING id",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .expect("legacy material");
+    sqlx::query(
+        "INSERT INTO import_sources \
+         (kind, chat_id, chat_title, created_at, updated_at) \
+         VALUES ('telegram', -100900, 'Legacy', 1_700_000_000, 1_700_000_000)",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("legacy source");
+    sqlx::query(
+        "INSERT INTO import_items \
+         (source_id, source_message_id, message_date, content_sha256, status, material_id, created_at) \
+         VALUES (1, 42, 1_700_000_000, 'sha', 'imported', ?1, 1_700_000_000)",
+    )
+    .bind(material_id)
+    .execute(&mut *conn)
+    .await
+    .expect("legacy item");
+    drop(conn);
+
+    // Upgrade to the current schema.
+    rustdepot::database::migrate(&pool)
+        .await
+        .expect("0007 must apply on a populated 0006 database");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    // Existing rows keep the empty default, which never matches lookups.
+    let fingerprint: String =
+        sqlx::query_scalar("SELECT content_fingerprint FROM materials WHERE id = ?1")
+            .bind(material_id)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("fingerprint column");
+    assert_eq!(fingerprint, "", "legacy rows keep the empty default");
+    let found = rustdepot::database::repositories::materials::MaterialRepo::find_id_by_fingerprint(
+        &mut conn, "",
+    )
+    .await
+    .expect("lookup");
+    assert_eq!(found, None, "the empty fingerprint never matches");
+
+    // The write/lookup round-trip works on the upgraded schema.
+    rustdepot::database::repositories::materials::MaterialRepo::set_content_fingerprint(
+        &mut conn,
+        material_id,
+        "fp-abc",
+    )
+    .await
+    .expect("set fingerprint");
+    let found = rustdepot::database::repositories::materials::MaterialRepo::find_id_by_fingerprint(
+        &mut conn, "fp-abc",
+    )
+    .await
+    .expect("lookup");
+    assert_eq!(found, Some(material_id));
+
+    // Pre-existing data survives the upgrade.
+    let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM import_items")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("count");
+    assert_eq!(items, 1, "legacy import items preserved");
+}
+
 /// F7 regression: retrying ONE member of an album whose primary already
 /// produced a material must be refused — resetting a single member would let
 /// the next run reprocess a subset of the album into a duplicate material.

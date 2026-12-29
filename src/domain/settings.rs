@@ -48,6 +48,10 @@ pub mod keys {
     /// Estimated AI output price, USD cents per 1M tokens (cost accounting only).
     pub const IMPORTER_AI_PRICE_OUTPUT_CENTS_PER_MTOK: &str =
         "importer.ai_price_output_cents_per_mtok";
+    /// Publish imported materials automatically when they pass every safety
+    /// check (default on; materials with rejected attachments always stay
+    /// unpublished drafts for admin review).
+    pub const IMPORTER_AUTO_PUBLISH: &str = "importer.auto_publish";
 }
 
 /// Settings key holding the persisted desired state of an optional module
@@ -115,6 +119,10 @@ pub fn defaults() -> Vec<(&'static str, String)> {
             keys::IMPORTER_AI_PRICE_OUTPUT_CENTS_PER_MTOK,
             "30".to_string(),
         ),
+        // Auto-publish clean imports by default; the owner can turn it off in
+        // the importer overview. Materials with rejected attachments always
+        // stay drafts regardless of this flag.
+        (keys::IMPORTER_AUTO_PUBLISH, "1".to_string()),
     ]
 }
 

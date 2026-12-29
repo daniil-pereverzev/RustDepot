@@ -1,7 +1,7 @@
 # Importer module
 
 The Importer is RustDepot's first optional module: it imports catalog
-**drafts** from external sources into the existing catalog. The first source
+**materials** from external sources into the existing catalog. The first source
 type is **Telegram**, read through a dedicated MTProto user account
 (grammers), because the Bot API cannot see channel history or forum topics.
 
@@ -40,7 +40,7 @@ Telegram (MTProto user client)          Bot API (Telers)
         │                  │      (parsers/, providers/)
         │                  ▼
         │          services::materials::create_in_tx
-        │          (unpublished draft, one transaction)
+        │          (one transaction; auto-published when clean)
         ▼
    SQLite: import_sources / import_items / import_item_files /
            import_runs / import_ai_usage   (migration 0004)
@@ -52,11 +52,18 @@ Telegram (MTProto user client)          Bot API (Telers)
 - Both parsers produce the same `ParsedMeta` and share one pipeline; nothing
   after parsing is parser-specific.
 - Imported materials are created through the existing
-  `services::materials` business rules (validation, search index, audit) and
-  always stay **unpublished drafts** for admin review.
+  `services::materials` business rules (validation, search index, audit).
+  **Clean imports are published automatically** (`importer.auto_publish`,
+  default on, owner toggle in the overview); materials with rejected
+  attachments, edited-source re-imports and payload-less drafts always stay
+  **unpublished for admin review** — the review queue for potentially
+  dangerous materials is preserved.
 - Telegram `file_id` values are bot-scoped, so downloaded attachments are
   re-uploaded through the Bot API to the storage chat (the owner's private
-  chat by default) before the catalog can send them.
+  chat by default) before the catalog can send them. Every accepted original
+  additionally keeps a **local reserve copy** under
+  `DATA_DIR/importer/files` (content-addressed by SHA-256); delivery still
+  uses Telegram `file_id` only, never the disk copy.
 
 ## Enablement and cost while disabled
 
@@ -149,7 +156,7 @@ re-verifies readability at any time; loss of membership or restricted
 | --- | --- |
 | `template` | Deterministic local parser only. No network, no keys. |
 | `ai` | AI parser only; requires owner consent per source + instance AI enablement + configured provider + daily budget. |
-| `auto` | Template first; AI only when the template result is incomplete. **A complete template result never triggers an AI request** (tested). If AI is unavailable or fails, the template result still stands. |
+| `auto` | Template first; AI only when the template result is incomplete. **A complete template result never triggers an AI request** (tested). Invalid AI output falls back to the template result; provider unavailability (network/5xx/429/auth) pauses the run and retries automatically (see [Progress](#progress-deduplication-and-restarts)). |
 
 The template parser supports RU/UK/EN field names with common variants
 (`Название`/`Назва`/`Title`, `Категория`/`Категорія`/`Category`,
@@ -160,18 +167,25 @@ emoji. The field-alias map is editable in the admin panel
 are rejected with a validation error. Missing values are never invented.
 
 The AI parser acts as a **cataloger**, not a rewriter. It sends **only the
-post text** (capped, wrapped as untrusted data with injection warnings)
-plus a bounded **snapshot of the existing catalog** (category names with
-their parent family, existing status names) to the provider with a strict
-JSON Schema; the answer is validated again in Rust. The model maps the post
-onto existing entries, extracts available metadata (title, language, tags,
-version, declared status) and proposes missing catalog entries as
+post text** (capped, wrapped as untrusted data with injection warnings and
+neutralized closing delimiters), the **attachment file names** (metadata
+only, never contents), the **source chat/topic label** and a bounded
+**snapshot of the existing catalog** (category names with their parent
+family, existing status names) to the provider with a strict JSON Schema;
+the answer is validated again in Rust. The model maps the post onto existing
+entries, extracts available metadata (title, language, tags, version,
+declared status) and proposes missing catalog entries as
 `category_proposals` — each with a `parent` family name taken from the
 existing catalog (e.g. `"Gemini 4 Neon"` with parent `"Gemini"`). It never
 invents characteristics, compatibility claims or test results, and its
-output never rewrites the source text. Attachment contents are **never**
-sent to the model (tested). The source text is treated as untrusted data
-throughout; an empty post text never triggers an AI call.
+output never rewrites the source text. A declared status must come with a
+`status_evidence` quote that Rust verifies against the post text (case-
+insensitive, whitespace-collapsed) before the status is applied — so
+cross-language semantic mapping keeps working (the quote is in the post's
+language, the status name in the catalog's) while a status without
+verifiable evidence falls back to *Not tested*. Attachment contents are
+**never** sent to the model (tested). The source text is treated as
+untrusted data throughout; an empty post text never triggers an AI call.
 
 ## Cataloging: drafts from unstructured posts
 
@@ -189,11 +203,17 @@ time (all rules below are covered by integration tests):
   content, so the admin reviews exactly what the source said. Descriptions
   are capped at the catalog limit of 4000 chars (longer texts are cut with
   a `…` marker).
+- **Original text as a file**: when a post has text but no TXT/MD
+  attachment, the FULL original text (unlike the capped description) is
+  re-uploaded as a `.txt` file and attached to the material, so users can
+  download the exact prompt. Skipped when a TXT/MD attachment already
+  exists or the material's file cap (10) is reached.
 - **Status**: an explicitly declared status is matched against existing
-  statuses by name; anything absent or unrecognized falls back to the
-  neutral **"Not tested"** status (found by alias across EN/RU/UK, recreated
-  localized only if an instance deleted it). Arbitrary source text never
-  mints new statuses — no invented verification results.
+  statuses by name; anything absent, unrecognized or lacking verifiable
+  evidence falls back to the neutral **"Not tested"** status (found by
+  alias across EN/RU/UK, recreated localized only if an instance deleted
+  it). Arbitrary source text never mints new statuses — no invented
+  verification results.
 - **Categories**: every mentioned category/model name is resolved against
   the existing catalog (case-insensitive). A missing entry is **created**:
   under the AI-proposed parent family, else under the longest existing
@@ -207,9 +227,14 @@ time (all rules below are covered by integration tests):
 - **Empty messages** (no text and no attachments) are the only
   content-based skip, recorded as `empty_content`. Protected `noforwards`
   content is still never redistributed (`protected_content`).
-- Imports always stay **unpublished drafts**. Publishing requires at least
-  one category and a payload — a file **or** a non-empty description — so
-  text-only prompt materials are publishable while empty cards are not.
+- **Publication**: clean imports are **published automatically** in the same
+  transaction (`importer.auto_publish`, default **on**, owner toggle in the
+  importer overview). The review queue for potentially dangerous materials
+  is preserved: any rejected attachment, an edited-source re-import, or a
+  payload-less draft (no file and no description) keeps the material
+  unpublished. Publishing requires at least one category and a payload — a
+  file **or** a non-empty description — so text-only prompt materials are
+  publishable while empty cards are not.
 
 ## AI provider (Mistral)
 
@@ -241,12 +266,35 @@ time (all rules below are covered by integration tests):
   `import_item_files` (including rejected files, so the admin can see why
   something was skipped). At most 10 files per material (catalog limit).
 - Rejected files are excluded from the draft; the rest of the post still
-  imports.
+  imports — but the material then **stays unpublished** for admin review
+  even when auto-publish is on.
+- **Local reserve copies**: every ACCEPTED original is additionally written
+  to `DATA_DIR/importer/files/<sha256>__<sanitized name>` (atomic tmp+rename,
+  content-addressed, idempotent on re-import). Telegram remains the only
+  delivery mechanism; the disk copy is a reserve/backup only and is never
+  served. Rejected files are never written to disk. Attachment bytes
+  transit through the server's RAM for inspection and re-upload (nothing is
+  executed, no temporary files are created) — the "never downloaded to the
+  server" wording in the 0001 migration comment refers to disk storage,
+  which remains true apart from this explicit reserve store.
 
 ## Progress, deduplication and restarts
 
 - `UNIQUE(source_id, source_message_id)` on `import_items` is the
   idempotency backbone: re-imports never create duplicate materials.
+- **Cross-source dedup**: every imported material stores a content
+  fingerprint (migration 0007) — SHA-256 over the normalized original text
+  plus the SHA-256 of every accepted attachment (no source message ids, no
+  file names). Before creating a material the pipeline checks (inside the
+  commit transaction) whether one with the same fingerprint already exists
+  from ANY source, including the same one: identical content is then merged
+  into the existing material instead of creating a duplicate — the item is
+  marked `skipped` with reason `duplicate_content` and a link to the
+  existing material (visible on the Errors screen, opens its card). Different
+  prompts of one model stay independent materials (the text differs).
+  Limitation: attachments are downloaded and uploaded before the check, so
+  a duplicate can leave one unreferenced storage-chat message (same class
+  as the orphan window below).
 - Albums (messages sharing a Telegram `grouped_id`) are buffered until
   complete — even across fetch batches and raw-scan boundaries — and
   imported as **one** material with all members' files; other members are
@@ -296,10 +344,19 @@ time (all rules below are covered by integration tests):
   imports continue without losing progress. Runs left `running` by a crash
   are marked `interrupted` at the next module start; a panicking run task
   is isolated, unregisters itself and marks its run row failed (tested).
-- **Source edits never overwrite the catalog**: an imported item whose
-  source content changed is flagged `source_edited` and the material —
-  including manual admin edits — is left untouched (tested). The content
-  hash covers every album member's text, not only the caption's.
+  **Startup resume**: at every module start, each enabled source with
+  unprocessed items immediately gets a run with trigger `startup` — no
+  manual click or schedule wait is needed after a restart (tested).
+- **Source edits create a new draft version**: when a re-fetch shows that
+  an imported message's content changed, the group is reset and reprocessed
+  into a NEW material; the previous material — including manual admin
+  edits — is left untouched, and the new version always stays unpublished
+  for review (auto-publish never applies to re-imports). Detection happens
+  only when the message is re-fetched (a manual **Rescan history**);
+  steady-state runs never re-read imported messages. A partial album
+  re-fetch is never mistaken for an edit (completeness check). The old
+  `source_edited` flag-only behavior was replaced by this versioning
+  (owner decision).
 - FloodWait is honored in full: the requested wait elapses in cancel-aware
   slices before the retry (an early retry inside the flood window is never
   attempted); access loss and session revocation fail the run with a
@@ -329,33 +386,42 @@ Per source, independent: **manual**, **interval** (seconds, min 300, counted
 from the previous run's finish), **daily** (HH:MM UTC). The scheduler is one
 lightweight task per module instance (15 s tick); due runs launch through
 the run controller which enforces one run per source and a global
-concurrency bound (2). Manual runs work on any source; scheduled runs only
-on enabled ones. Stopping the module cancels the scheduler (abort + awaited
-termination) and all in-flight runs (grace period, then abort + awaited
-termination); a stopping run keeps its registry entry until its task has
-fully exited, so a concurrent start can never overlap with a dying run, and
-concurrent stops wait for each other instead of reopening the source
-(tests). Termination is owned by a dedicated reaper task holding the run
-handle: dropping a stop request mid-wait cannot detach a run task, a
-force-aborted run is marked `failed` with the interrupt reason (no stale
-`running` rows), and a stopped controller never accepts new runs — the
-module start builds a fresh one (tested). Re-enabling starts exactly one
-new scheduler (tested).
+concurrency bound (2). Due rules: manual sources are never auto-launched; a
+scheduled source that has **never finished a run is due immediately** (the
+first import must not wait a full interval — adding a source also starts a
+run right away from the admin wizard); interval counts from the last
+finish; daily fires at HH:MM UTC when no run has finished since that time
+today, so a daily run missed while the bot was off fires late on the next
+tick after startup instead of being silently skipped. Manual runs work on
+any source; scheduled runs only on enabled ones. Stopping the module
+cancels the scheduler (abort + awaited termination) and all in-flight runs
+(grace period, then abort + awaited termination); a stopping run keeps its
+registry entry until its task has fully exited, so a concurrent start can
+never overlap with a dying run, and concurrent stops wait for each other
+instead of reopening the source (tests). Termination is owned by a
+dedicated reaper task holding the run handle: dropping a stop request
+mid-wait cannot detach a run task, a force-aborted run is marked `failed`
+with the interrupt reason (no stale `running` rows), and a stopped
+controller never accepts new runs — the module start builds a fresh one
+(tested). Re-enabling starts exactly one new scheduler (tested).
 
 ## Admin UI
 
 Owner-only throughout (entry-point action list, handler check, service
 `require_owner`, and per-input dialog re-checks). **Modules** → **Importer**:
 
-- overview: state, diagnostics, last error, enable/disable;
+- overview: state, diagnostics, last error, enable/disable, **Auto-publish**
+  toggle (default on; clean imports publish automatically, flagged materials
+  always stay drafts);
 - **Telegram account**: connection status and account info;
-- **Sources**: list, add (chat → topic wizard with search), card with parser
-  mode, schedule, enable/AI-consent toggles, **Run import** / **Stop
-  import**, **Check access**, delete (with confirmation);
-- **Runs**: history with counters and triggers;
+- **Sources**: list, add (chat → topic wizard with search; the first import
+  run starts immediately), card with parser mode, schedule, enable/AI-consent
+  toggles, **Run import** / **Stop import**, **Check access**, delete (with
+  confirmation);
+- **Runs**: history with counters and triggers (manual / schedule / startup);
 - **Drafts**: imported items opening the existing material card;
-- **Errors**: items with notes/errors (`source_edited`, rejections, AI
-  failures);
+- **Errors**: items with notes/errors (`duplicate_content`, rejections, AI
+  failures, deferred reasons);
 - **Retry**: a ↻ button on failed/skipped items (and on imported items
   whose material was deleted) resets the item to pending with a fresh
   attempt budget; items linked to a live material are never reset —
@@ -377,23 +443,36 @@ Owner-only throughout (entry-point action list, handler check, service
 
 Runtime settings (admin panel, stored in SQLite): AI enable/model/daily
 budget/daily request cap, template alias map, storage chat id, max file
-bytes, AI price assumptions. Secrets stay in the environment, never in the
-database. The Pterodactyl egg exposes the three variables as optional.
+bytes, AI price assumptions, auto-publish toggle. Secrets stay in the
+environment, never in the database. The Pterodactyl egg exposes the three
+variables as optional.
 
 ## Limitations
 
 - Telegram `file_id` values are bot-scoped: moving the database to another
   bot requires re-uploading files (pre-existing documented limitation;
-  imported files are re-uploaded to the storage chat at import time).
-- Source edits after import are flagged, not auto-applied (by design, to
-  protect manual edits).
+  imported files are re-uploaded to the storage chat at import time). The
+  local reserve copies under `DATA_DIR/importer/files` survive such moves
+  (content-addressed by SHA-256) but are never served directly — re-import
+  or manual re-upload is still required. The reserve directory is not
+  garbage-collected automatically; deleting a material does not delete its
+  reserve copies.
+- Source edits after import create a new unpublished draft version on the
+  next **Rescan history** (the previous material is never touched);
+  detection requires the re-fetch, steady-state runs never re-read imported
+  messages, and a partial album re-fetch is never treated as an edit.
 - Attachment content changes with identical name/mime/size are not
   detected by the cheap group content hash (per-file SHA-256 is recorded
   at import time); the upload-reuse path relies on the same hash, so such
   a replacement would reuse the previous file reference. The recorded
   size is re-checked against the current `max_file_bytes` on reuse.
-- Daily schedules missed while the bot was off are skipped (next occurrence
-  is scheduled); interval schedules catch up once after a restart.
+- Schedules catch up after downtime: a daily run missed while the bot was
+  off fires late on the next tick after startup; a never-run scheduled
+  source is due immediately; interval schedules count from the last finish.
+- Cross-source dedup checks the content fingerprint inside the commit
+  transaction, after attachments were downloaded and uploaded — a duplicate
+  can therefore leave one unreferenced message in the storage chat (the
+  same documented orphan class as a crash between upload and record commit).
 - Forum "General" topic messages carry no explicit topic id; importing the
   whole chat includes them.
 - The MTProto client reads only what the dedicated account can access;
@@ -401,7 +480,9 @@ database. The Pterodactyl egg exposes the three variables as optional.
 - Draft descriptions are capped at the catalog's 4000-character limit;
   longer source texts are cut with a `…` marker (single Telegram posts are
   at most 4096 chars, so the loss is bounded; album captions joined together
-  can exceed it). The full original always remains in the source chat.
+  can exceed it). The full original always remains in the source chat and,
+  when no TXT/MD attachment exists, in the attached `.txt` file and the
+  local reserve copy.
 - Auto-created categories are bounded at 10 per imported group; beyond the
   cap, unresolved mentions fall back to the source's fallback category or
   "Other". The AI catalog snapshot sent to the provider lists at most 100

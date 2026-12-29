@@ -9,13 +9,19 @@
 //! Lifecycle:
 //! - `start` is idempotent (the manager also guards it): it recovers runs
 //!   left `running` by a crash, builds the uploader/AI provider/source
-//!   client, and spawns exactly one scheduler plus a run controller;
+//!   client, spawns exactly one scheduler plus a run controller, and
+//!   launches `startup` runs for enabled sources with unprocessed items
+//!   (automatic resume after a restart);
 //! - `stop` cancels the scheduler, cancels every in-flight run (grace period,
 //!   then abort), and drops the source client — which aborts the MTProto
 //!   runner and flushes the session. Settings and progress persist;
 //! - a missing Telegram configuration does NOT fail the module (the admin
 //!   can configure sources first); a revoked session or network failure at
 //!   connect time does (state `Failed` with a recorded reason).
+//!
+//! Imported originals additionally keep a local reserve copy under
+//! `DATA_DIR/importer/files` (see `backup.rs`); Telegram stays the only
+//! delivery mechanism.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -25,7 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::database::repositories::importer::RunRepo;
+use crate::database::repositories::importer::{ItemRepo, RunRepo, SourceRepo};
 use crate::domain::importer::RunTrigger;
 use crate::error::{AppError, Result};
 use crate::modules::{Module, ModuleContext, ModuleDescriptor, ModuleFuture, ModuleState};
@@ -33,6 +39,7 @@ use crate::modules::{Module, ModuleContext, ModuleDescriptor, ModuleFuture, Modu
 pub mod attachments;
 #[cfg(feature = "importer-telegram")]
 pub mod auth_cli;
+pub mod backup;
 pub mod parsers;
 pub mod pipeline;
 pub mod providers;
@@ -41,7 +48,8 @@ pub mod scheduler;
 pub mod sources;
 pub mod uploader;
 
-use pipeline::Pipeline;
+use backup::LocalBackup;
+use pipeline::{MAX_ITEM_ATTEMPTS, Pipeline};
 use runner::{RunController, RunRegistry};
 use scheduler::Scheduler;
 use sources::ImportSource as SourceClient;
@@ -308,7 +316,10 @@ impl Module for ImporterModule {
                 self.config.owner_id,
                 uploader,
                 ai_provider,
-            );
+            )
+            // Local reserve copies of imported originals under
+            // DATA_DIR/importer/files (Telegram stays the only delivery).
+            .with_backup(LocalBackup::new(&self.config.data_dir));
             if let Some(source) = &source {
                 pipeline = pipeline.with_source(source.kind(), source.clone());
             }
@@ -325,7 +336,7 @@ impl Module for ImporterModule {
             .spawn();
 
             *self.runtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(Runtime {
-                controller,
+                controller: controller.clone(),
                 scheduler_cancel,
                 scheduler_handle,
                 source,
@@ -333,6 +344,39 @@ impl Module for ImporterModule {
                 ai_status,
             });
             self.set_state(ModuleState::Idle);
+
+            // Automatic resume (RunTrigger::Startup): enabled sources with
+            // unprocessed items (pending, or failed with attempts left)
+            // continue right away instead of waiting for a manual or
+            // scheduled trigger after a restart.
+            match self.pool.acquire().await {
+                Ok(mut conn) => {
+                    let sources = SourceRepo::list(&mut conn, true).await.unwrap_or_default();
+                    for source in sources {
+                        let unprocessed = ItemRepo::min_unprocessed_message_id(
+                            &mut conn,
+                            source.id,
+                            MAX_ITEM_ATTEMPTS,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                        if unprocessed.is_some()
+                            && let Err(err) = controller.start_run(source.id, RunTrigger::Startup)
+                        {
+                            tracing::warn!(
+                                source_id = source.id,
+                                %err,
+                                "startup import launch failed"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "startup resume check skipped");
+                }
+            }
+
             tracing::info!(
                 telegram = telegram_status,
                 ai = ai_status,

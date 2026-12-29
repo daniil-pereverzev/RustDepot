@@ -25,6 +25,26 @@ pub(crate) fn group_content_hash(group: &[SourceMessage], primary_pos: usize) ->
     sha256_hex(input.as_bytes())
 }
 
+/// Cross-source content fingerprint of one imported group: SHA-256 over the
+/// normalized original text plus the SHA-256 of every ACCEPTED attachment
+/// (content-addressed — no source message ids, no file names). Two groups
+/// with identical text and identical file contents produce the same
+/// fingerprint regardless of source, which is what cross-source
+/// deduplication matches on. Rejected files are excluded (they never enter
+/// the material); different prompts produce different fingerprints.
+pub(crate) fn content_fingerprint(original_text: &str, accepted_hashes: &[String]) -> String {
+    let mut hashes: Vec<&str> = accepted_hashes.iter().map(String::as_str).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    let mut input = String::from("rd-fp-v1\u{1f}");
+    input.push_str(original_text.trim());
+    for hash in hashes {
+        input.push('\u{1e}');
+        input.push_str(hash);
+    }
+    sha256_hex(input.as_bytes())
+}
+
 /// Split the buffer into complete message groups, retaining a trailing open
 /// album group unless `end_of_history` is set.
 ///

@@ -9,7 +9,7 @@ use crate::database::repositories::statuses::StatusRepo;
 use crate::domain::importer::ParsedMeta;
 use crate::error::AppError;
 use crate::modules::importer::parsers::AliasMap;
-use crate::modules::importer::parsers::ai::{AiParser, CatalogContext};
+use crate::modules::importer::parsers::ai::{AiExtra, AiParser, CatalogContext};
 use crate::modules::importer::parsers::template::TemplateParser;
 use crate::modules::importer::providers::AiError;
 use crate::modules::importer::sources::SourceMessage;
@@ -31,13 +31,17 @@ pub(crate) enum ParseOutcome {
     Meta(Box<ParsedMeta>, MetaOrigin),
     /// Parsing is impossible right now for a reason that is NOT a property
     /// of the message content (AI not consented/configured, daily budget or
-    /// request cap reached). The group must NOT be terminally skipped: its
-    /// rows stay pending and the run pauses, so the next run (after the
-    /// budget resets or the admin fixes the configuration) retries it
+    /// request cap reached, provider unavailable/unauthorized/rate-limited).
+    /// The group must NOT be terminally skipped: its rows stay pending and
+    /// the run pauses, so the next run (after the budget resets, the provider
+    /// recovers or the admin fixes the configuration) retries it
     /// automatically. Terminal skips are reserved for content-determined
     /// outcomes only.
     Defer(String),
-    /// Retryable parser failure (provider error, invalid response).
+    /// Retryable parser failure: invalid AI output (bad JSON/schema). The
+    /// item fails with an attempt counted; after MAX_ITEM_ATTEMPTS it stays
+    /// failed until an explicit admin retry. Provider UNAVAILABILITY is not
+    /// here — it defers (see [`ParseOutcome::Defer`]).
     Failed(String),
     Cancelled,
 }
@@ -48,6 +52,7 @@ impl Pipeline {
         ctx: &GroupCtx<'_>,
         primary: &SourceMessage,
         extracted_texts: &[String],
+        file_names: &[String],
     ) -> ParseOutcome {
         let alias_map = AliasMap::from_settings_json(Some(&ctx.settings.template_aliases_json))
             .unwrap_or_default();
@@ -86,7 +91,7 @@ impl Pipeline {
                 if self.ai_provider.is_none() {
                     return ParseOutcome::Defer("ai_not_configured".to_string());
                 }
-                self.run_ai(ctx, &primary.text).await
+                self.run_ai(ctx, &primary.text, file_names).await
             }
             crate::domain::importer::ParserMode::Auto => {
                 let meta = template.parse(&template_input);
@@ -100,7 +105,7 @@ impl Pipeline {
                     // fill the gaps at draft time — nothing is skipped).
                     return ParseOutcome::Meta(Box::new(meta), MetaOrigin::Template);
                 }
-                match self.run_ai(ctx, &primary.text).await {
+                match self.run_ai(ctx, &primary.text, file_names).await {
                     ParseOutcome::Meta(ai_meta, origin) => {
                         if origin == MetaOrigin::Ai && ai_meta.has_catalog_data() {
                             ParseOutcome::Meta(ai_meta, origin)
@@ -110,14 +115,16 @@ impl Pipeline {
                             ParseOutcome::Meta(Box::new(meta), MetaOrigin::Template)
                         }
                     }
-                    // Budget/cap reached: pause the run and retry when the
-                    // budget resets, so the post gets its AI cataloging
-                    // instead of importing immediately with template-only
-                    // metadata.
+                    // Budget/cap reached or the provider is unavailable:
+                    // pause the run and retry when the cause is fixed, so
+                    // the post gets its AI cataloging instead of importing
+                    // immediately with template-only metadata.
                     ParseOutcome::Defer(reason) => ParseOutcome::Defer(reason),
                     ParseOutcome::Failed(err) => {
-                        // AI unavailable mid-run: the template result still
-                        // stands (the bot and the template parser keep working).
+                        // Invalid AI output mid-run: the template result
+                        // still stands (the bot and the template parser keep
+                        // working). Provider UNAVAILABILITY never reaches
+                        // this arm — it defers above.
                         tracing::warn!(%err, "ai parse failed in auto mode; using template result");
                         ParseOutcome::Meta(Box::new(meta), MetaOrigin::Template)
                     }
@@ -156,9 +163,15 @@ impl Pipeline {
     }
 
     /// One AI parse with an atomic budget reservation and usage accounting.
-    /// The model receives only the post text plus the catalog snapshot —
-    /// never attachment contents, never secrets.
-    pub(crate) async fn run_ai(&self, ctx: &GroupCtx<'_>, text: &str) -> ParseOutcome {
+    /// The model receives only the post text, the attachment file names and
+    /// the source chat/topic label plus the catalog snapshot — never
+    /// attachment contents, never secrets.
+    pub(crate) async fn run_ai(
+        &self,
+        ctx: &GroupCtx<'_>,
+        text: &str,
+        file_names: &[String],
+    ) -> ParseOutcome {
         let Some(provider) = &self.ai_provider else {
             return ParseOutcome::Defer("ai_not_configured".to_string());
         };
@@ -174,7 +187,14 @@ impl Pipeline {
         }
         let catalog = self.catalog_context().await;
         let parser = AiParser::new(provider.as_ref(), ctx.settings.ai_model.clone());
-        match parser.parse_with_usage(text, &catalog, ctx.cancel).await {
+        let extra = AiExtra {
+            file_names: file_names.to_vec(),
+            source_label: Some(ctx.source.display_name()),
+        };
+        match parser
+            .parse_with_usage(text, &catalog, &extra, ctx.cancel)
+            .await
+        {
             Ok(outcome) => {
                 if let Err(err) = record_ai_usage(
                     &self.pool,
@@ -189,7 +209,16 @@ impl Pipeline {
                 ParseOutcome::Meta(Box::new(outcome.meta), MetaOrigin::Ai)
             }
             Err(AiError::Cancelled) => ParseOutcome::Cancelled,
-            Err(err) => {
+            // Provider unavailability is NOT a content verdict: the group
+            // defers (rows stay pending, the run pauses) and the next run
+            // retries automatically once the provider recovers or the admin
+            // fixes the configuration. Only invalid AI output is a
+            // retryable item failure.
+            Err(AiError::Unauthorized) => ParseOutcome::Defer("ai_unauthorized".to_string()),
+            Err(AiError::RateLimited) => ParseOutcome::Defer("ai_rate_limited".to_string()),
+            Err(AiError::Request(_)) => ParseOutcome::Defer("ai_provider_unavailable".to_string()),
+            Err(AiError::NotConfigured) => ParseOutcome::Defer("ai_not_configured".to_string()),
+            Err(err @ AiError::InvalidResponse(_)) => {
                 // The request was already counted by the reservation; token
                 // counts are unknown on error paths, so nothing more is added.
                 ParseOutcome::Failed(format!("ai: {err}"))

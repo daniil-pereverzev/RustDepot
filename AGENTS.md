@@ -75,13 +75,21 @@ src/
     importer/             first module (features importer / importer-ai /
                           importer-telegram; see docs/importer.md)
       mod.rs              lifecycle wiring (source connect, scheduler, runs)
-      pipeline.rs         fetch → parse → attachments → draft; dedup, restart
-                          resume, album grouping, atomic per-group commits;
-                          cataloging defaults (neutral title, empty
+      pipeline.rs         fetch → parse → attachments → draft; dedup
+                          (per-message UNIQUE + cross-source content
+                          fingerprint), restart resume, album grouping,
+                          atomic per-group commits; cataloging defaults
+                          (neutral title, empty
                           description, "Not tested" status, "Other" category,
                           missing-category creation reusing the hierarchy) —
                           missing metadata never skips a material; AI output
-                          never rewrites source text (drafts keep it verbatim)
+                          never rewrites source text (drafts keep it verbatim);
+                          clean imports auto-publish (importer.auto_publish,
+                          default on) while rejected-attachment materials,
+                          edited-source reimports and payload-less drafts
+                          stay unpublished for review; a post's text is also
+                          preserved as a .txt file when no TXT/MD attachment
+                          exists
       runner.rs           run registry, per-source overlap guard, global
                           concurrency bound, cancel tokens
       scheduler.rs        per-source manual/interval/daily schedules
@@ -92,6 +100,8 @@ src/
                           outputs + Rust-side validation), mod.rs (aliases)
       providers/          AiProvider trait; mistral.rs (HTTP, redacted)
       attachments.rs      SHA-256, TXT/MD extraction, ZIP inspection
+      backup.rs           local reserve copies of imported originals
+                          (DATA_DIR/importer/files, content-addressed)
       auth_cli.rs         interactive terminal-only authorization (2FA)
   database/
     mod.rs                pool creation (WAL, busy_timeout, foreign_keys),
@@ -133,7 +143,7 @@ src/
       dialogs.rs          free-text / document input routed by dialog state
 assets/banners/           optimized PNGs embedded with `include_bytes!`
 locales/                  en.json, uk.json, ru.json (flat key → text)
-migrations/               SQLx migrations (0001_init.sql, ... 0006_importer_album_integrity.sql)
+migrations/               SQLx migrations (0001_init.sql, ... 0007_material_content_fingerprint.sql)
 tests/                    integration tests (temp DBs, mock Telegram API;
                           importer_pipeline.rs, importer_ui.rs feature-gated)
 docs/                     architecture.md, importer.md, modules.md, guides
@@ -214,10 +224,13 @@ split it by responsibility, not arbitrarily. Functions should do one thing.
   `UNIQUE(material_id, file_unique_id)`).
 - Timestamps: INTEGER unix seconds UTC.
 - Custom emoji ids are stored as TEXT.
-- Files are stored as Telegram `file_id` / `file_unique_id` only; the bot never
-  downloads file content to disk. `file_id` is bound to the bot that received
+- Files are stored as Telegram `file_id` / `file_unique_id` only; delivery
+  never reads from disk. `file_id` is bound to the bot that received
   it — copying the SQLite file to another bot does NOT transfer files (documented
-  limitation). Standard banners are embedded in the binary; their lazy upload
+  limitation). Exception (owner-approved reserve): the Importer additionally
+  writes a content-addressed local reserve copy of every ACCEPTED imported
+  original under `DATA_DIR/importer/files` (`backup.rs`); it is a backup only,
+  never a delivery source. Standard banners are embedded in the binary; their lazy upload
   cache keys include the numeric bot id and artwork hash. A stale cached id is
   evicted and retried with embedded bytes. Admin-uploaded files/banners still
   require manual re-upload when moving to a different bot.

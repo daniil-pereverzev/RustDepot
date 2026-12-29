@@ -1,10 +1,13 @@
 //! Per-source import scheduler: manual, interval and daily schedules.
 //!
 //! The scheduler is a single lightweight task per module instance. On every
-//! tick it loads the enabled sources, computes each source's next due time
-//! from its schedule and the last finished run, and launches due runs through
-//! [`RunControl`] (which enforces per-source overlap protection and the
-//! global concurrency bound). Manual sources are never auto-launched.
+//! tick it loads the enabled sources, evaluates each source's schedule
+//! against the last finished run ([`ScheduleValue::is_due`]: never-run
+//! sources are due immediately, intervals count from the last finish, daily
+//! fires at HH:MM UTC when nothing has run since then today) and launches
+//! due runs through [`RunControl`] (which enforces per-source overlap
+//! protection and the global concurrency bound). Manual sources are never
+//! auto-launched.
 //!
 //! Stopping the module cancels the scheduler token: no further runs are
 //! launched and the task exits. Re-enabling starts exactly one new scheduler.
@@ -85,12 +88,13 @@ impl Scheduler {
             }
             let schedule = source.schedule();
             let last_finished = RunRepo::last_finished_at(&mut conn, source.id).await?;
-            let Some(next) = schedule.next_run_after(now, last_finished) else {
-                continue; // manual schedule
-            };
-            if next <= now
-                && let Err(err) = self.control.start_run(source.id, RunTrigger::Schedule)
-            {
+            // Manual sources are never auto-launched; a scheduled source that
+            // never finished a run is due immediately (first import), daily
+            // fires at HH:MM UTC when nothing has run since then today.
+            if !schedule.is_due(now, last_finished) {
+                continue;
+            }
+            if let Err(err) = self.control.start_run(source.id, RunTrigger::Schedule) {
                 tracing::warn!(source_id = source.id, %err, "scheduled import launch failed");
             }
         }

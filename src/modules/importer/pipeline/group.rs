@@ -145,6 +145,73 @@ impl Pipeline {
         })
     }
 
+    /// Whether the fetched group covers every known member of its album.
+    /// Guards the edit-reimport path: a PARTIAL album re-fetch (e.g. a
+    /// raw-scan boundary at end of history) produces a different group hash
+    /// and must never be mistaken for a source edit — reprocessing a subset
+    /// would create a duplicate material. Returns false on any DB error
+    /// (conservative: no reimport).
+    pub(crate) async fn album_group_complete(
+        &self,
+        source_id: i64,
+        grouped_id: i64,
+        group: &[SourceMessage],
+    ) -> bool {
+        let Ok(mut conn) = self.pool.acquire().await else {
+            return false;
+        };
+        let Ok(members) = ItemRepo::list_album_members(&mut conn, source_id, grouped_id).await
+        else {
+            return false;
+        };
+        members
+            .iter()
+            .all(|m| group.iter().any(|g| g.id == m.source_message_id))
+    }
+
+    /// Reset every existing row of a group whose source content changed after
+    /// import, so the group is reprocessed into a NEW draft version (the
+    /// previous material is never touched). One transaction: a partial reset
+    /// would leave the album half-reset. Returns false on any database error.
+    pub(crate) async fn reset_group_for_reimport(
+        &self,
+        source_id: i64,
+        group: &[SourceMessage],
+    ) -> bool {
+        let Ok(mut conn) = self.pool.acquire().await else {
+            return false;
+        };
+        let Ok(mut tx) = conn.begin().await else {
+            return false;
+        };
+        for message in group {
+            let item = match ItemRepo::get_by_message(&mut tx, source_id, message.id).await {
+                Ok(item) => item,
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                    return false;
+                }
+            };
+            if let Some(item) = item {
+                // Drop the previous version's file records: the reimport must
+                // build the new version from the CURRENT source state, never
+                // reuse stale upload references (a retry of the new version
+                // still reuses the records it writes itself).
+                if let Err(err) = ItemRepo::clear_files(&mut tx, item.id).await {
+                    tracing::warn!(%err, item_id = item.id, "failed to clear old file records");
+                    let _ = tx.rollback().await;
+                    return false;
+                }
+                if let Err(err) = ItemRepo::reset_for_reimport(&mut tx, item.id).await {
+                    tracing::warn!(%err, item_id = item.id, "failed to reset item for reimport");
+                    let _ = tx.rollback().await;
+                    return false;
+                }
+            }
+        }
+        tx.commit().await.is_ok()
+    }
+
     /// Record a non-content deferral reason on every pending member so the
     /// admin can see why the group is waiting (rows stay `pending` and
     /// retry automatically on the next run).

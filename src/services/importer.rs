@@ -46,6 +46,10 @@ pub struct ImporterSettings {
     /// Instance default locale, used to localize importer-generated
     /// fallback names (neutral titles, "Other" category, "Not tested").
     pub default_locale: String,
+    /// Publish imported materials automatically when they pass every safety
+    /// check. Absent setting = ON (the seeded default); materials with
+    /// rejected attachments always stay unpublished drafts for review.
+    pub auto_publish: bool,
 }
 
 impl ImporterSettings {
@@ -92,6 +96,11 @@ impl ImporterSettings {
             )
             .max(0),
             default_locale: get(keys::DEFAULT_LOCALE).unwrap_or_else(|| "en".to_string()),
+            // Default ON when the key is absent (pre-feature databases); the
+            // seed writes "1" explicitly, the admin toggle writes "0"/"1".
+            auto_publish: get(keys::IMPORTER_AUTO_PUBLISH)
+                .map(|v| v == "1")
+                .unwrap_or(true),
         })
     }
 
@@ -182,6 +191,28 @@ pub async fn set_ai_max_requests_per_day(
         &requests.to_string(),
     )
     .await?;
+    Ok(())
+}
+
+/// Enable/disable auto-publication of clean imported materials. Owner-only.
+/// Materials with rejected attachments always stay drafts regardless.
+pub async fn set_auto_publish(pool: &SqlitePool, actor_id: i64, enabled: bool) -> Result<()> {
+    crate::services::admins::require_owner(pool, actor_id).await?;
+    set_setting(
+        pool,
+        keys::IMPORTER_AUTO_PUBLISH,
+        if enabled { "1" } else { "0" },
+    )
+    .await?;
+    crate::services::audit::log_lossy(
+        pool,
+        actor_id,
+        "importer.auto_publish",
+        if enabled { "1" } else { "0" },
+        "ok",
+        "",
+    )
+    .await;
     Ok(())
 }
 
@@ -716,6 +747,7 @@ mod tests {
             price_input_cents_per_mtok: 10,
             price_output_cents_per_mtok: 30,
             default_locale: "en".to_string(),
+            auto_publish: true,
         };
         // 1M input tokens = 10 cents; 1M output = 30 cents.
         assert_eq!(settings.estimate_cost_cents(1_000_000, 0), 10);

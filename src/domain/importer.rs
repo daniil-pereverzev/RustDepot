@@ -204,23 +204,29 @@ impl ScheduleValue {
         }
     }
 
-    /// Next run timestamp (unix seconds UTC) after `after`, given the last
-    /// run finish (for intervals). Returns None for manual schedules.
-    pub fn next_run_after(self, after: i64, last_finished: Option<i64>) -> Option<i64> {
+    /// Whether a run is due at `now` given the last finished run (`None` =
+    /// never ran). Manual schedules are never due. A scheduled source that
+    /// has never finished a run is due IMMEDIATELY (the first import of a
+    /// freshly added source must not wait for the schedule; the admin
+    /// wizard also starts a run right away, this is the safety net).
+    /// Interval counts from the last finish; daily fires at HH:MM UTC when
+    /// no run has finished since that time today — a daily run missed while
+    /// the bot was off fires late on the next tick after startup instead of
+    /// being silently skipped.
+    pub fn is_due(self, now: i64, last_finished: Option<i64>) -> bool {
         match self {
-            ScheduleValue::Manual => None,
-            ScheduleValue::Interval(secs) => {
-                let base = last_finished.unwrap_or(after);
-                Some(base + secs as i64)
-            }
+            ScheduleValue::Manual => false,
+            ScheduleValue::Interval(secs) => match last_finished {
+                None => true,
+                Some(finished) => now >= finished.saturating_add(secs as i64),
+            },
             ScheduleValue::Daily(minutes) => {
-                let day_start = after.div_euclid(86_400) * 86_400;
-                let today = day_start + minutes as i64 * 60;
-                if today > after {
-                    Some(today)
-                } else {
-                    Some(today + 86_400)
-                }
+                let Some(finished) = last_finished else {
+                    return true;
+                };
+                let day_start = now.div_euclid(86_400) * 86_400;
+                let today_at = day_start + minutes as i64 * 60;
+                now >= today_at && finished < today_at
             }
         }
     }
@@ -296,6 +302,15 @@ pub struct ParsedMeta {
     /// Status name as declared in the source; resolved against existing
     /// statuses by name, never created implicitly.
     pub declared_status: Option<String>,
+    /// Verbatim quote from the source post that declares the status (AI
+    /// parser only). The pipeline verifies the quote actually appears in the
+    /// post text before applying the status, so a status is never attached
+    /// without evidence — while still allowing cross-language semantic
+    /// mapping (the quote is in the post's language, the status name in the
+    /// catalog's). Template-extracted statuses are verbatim field values and
+    /// need no separate evidence.
+    #[serde(default)]
+    pub status_evidence: Option<String>,
     /// "Usage" field; composed into the description paragraph-wise.
     pub usage: Option<String>,
     pub version: Option<String>,
@@ -694,33 +709,33 @@ mod tests {
     }
 
     #[test]
-    fn schedule_next_run() {
-        // Interval counts from the last finish.
-        assert_eq!(
-            ScheduleValue::Interval(600).next_run_after(1_000, Some(900)),
-            Some(1_500)
-        );
-        assert_eq!(
-            ScheduleValue::Interval(600).next_run_after(1_000, None),
-            Some(1_600)
-        );
-        // Daily: later today when still ahead, tomorrow otherwise.
-        // Daily(600) = 10:00 UTC = 36_000 seconds after day start.
-        let day = 1_700_000_000i64.div_euclid(86_400) * 86_400;
-        assert_eq!(
-            ScheduleValue::Daily(600).next_run_after(day + 60, None),
-            Some(day + 36_000)
-        );
-        assert_eq!(
-            ScheduleValue::Daily(600).next_run_after(day + 36_000, None),
-            Some(day + 86_400 + 36_000),
-            "exactly at run time means tomorrow"
-        );
-        assert_eq!(
-            ScheduleValue::Daily(600).next_run_after(day + 36_001, None),
-            Some(day + 86_400 + 36_000)
-        );
-        assert_eq!(ScheduleValue::Manual.next_run_after(1_000, None), None);
+    fn schedule_is_due() {
+        let now = 1_700_000_000i64;
+        // Manual is never due.
+        assert!(!ScheduleValue::Manual.is_due(now, None));
+        assert!(!ScheduleValue::Manual.is_due(now, Some(now - 10_000)));
+        // Interval: never ran -> due immediately; otherwise counted from the
+        // last finish.
+        assert!(ScheduleValue::Interval(600).is_due(now, None));
+        assert!(!ScheduleValue::Interval(600).is_due(now, Some(now - 599)));
+        assert!(ScheduleValue::Interval(600).is_due(now, Some(now - 600)));
+        assert!(ScheduleValue::Interval(600).is_due(now, Some(now - 10_000)));
+        // Daily(600) = 10:00 UTC = 36_000 s after day start.
+        let day = now.div_euclid(86_400) * 86_400;
+        let ten_am = day + 36_000;
+        // Never ran: due immediately, like interval.
+        assert!(ScheduleValue::Daily(600).is_due(day + 60, None));
+        // At/after 10:00 with no run since 10:00 today: due.
+        assert!(ScheduleValue::Daily(600).is_due(ten_am, Some(ten_am - 86_400)));
+        assert!(ScheduleValue::Daily(600).is_due(ten_am + 3_600, Some(ten_am - 1)));
+        // Already ran today at/after 10:00: not due again.
+        assert!(!ScheduleValue::Daily(600).is_due(ten_am + 3_600, Some(ten_am + 5)));
+        // A run finished before 10:00 today does not block the 10:00 run.
+        assert!(ScheduleValue::Daily(600).is_due(ten_am + 60, Some(ten_am - 3_600)));
+        // Next day before 10:00: not due.
+        assert!(!ScheduleValue::Daily(600).is_due(ten_am + 86_400 - 3_600, Some(ten_am)));
+        // Missed while the bot was off: fires late on the next tick.
+        assert!(ScheduleValue::Daily(600).is_due(ten_am + 7_200, Some(ten_am - 86_400)));
     }
 
     #[test]
