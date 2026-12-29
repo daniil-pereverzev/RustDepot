@@ -106,7 +106,7 @@ async fn material_create_is_transactional() {
 }
 
 #[tokio::test]
-async fn publish_requires_category_and_file() {
+async fn publish_requires_category_and_payload() {
     let db = setup().await;
     let mut conn = db.conn().await;
     let mat = MaterialRepo::create(
@@ -129,6 +129,75 @@ async fn publish_requires_category_and_file() {
         matches!(err, AppError::Validation(_)),
         "no category -> cannot publish"
     );
+}
+
+#[tokio::test]
+async fn publish_allows_text_only_materials_but_not_empty_cards() {
+    let db = setup().await;
+    let mut conn = db.conn().await;
+    let category = CategoryRepo::create(&mut conn, None, "Prompts", "", 10)
+        .await
+        .unwrap();
+
+    // Text-only material (imported prompt without attachments): publishable.
+    let text_only = MaterialRepo::create(
+        &mut conn,
+        NewMaterial {
+            title: "Prompt",
+            description: "The full prompt text",
+            version: None,
+            status_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    MaterialRepo::set_categories(&mut conn, text_only.id, &[category.id])
+        .await
+        .unwrap();
+    // Empty card (no files, no description): NOT publishable.
+    let empty = MaterialRepo::create(
+        &mut conn,
+        NewMaterial {
+            title: "Empty",
+            description: "",
+            version: None,
+            status_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    MaterialRepo::set_categories(&mut conn, empty.id, &[category.id])
+        .await
+        .unwrap();
+    drop(conn);
+
+    services::materials::publish(&db.pool, 4242, text_only.id)
+        .await
+        .expect("text-only material publishes");
+    let err = services::materials::publish(&db.pool, 4242, empty.id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::Validation(_)),
+        "file-less AND description-less card cannot publish"
+    );
+}
+
+#[tokio::test]
+async fn material_creation_allows_empty_description() {
+    let db = setup().await;
+    let mut conn = db.conn().await;
+    let category = CategoryRepo::create(&mut conn, None, "Files", "", 10)
+        .await
+        .unwrap();
+    let mut draft = draft("No description");
+    draft.description = None;
+    draft.category_ids = vec![category.id];
+    drop(conn);
+    let material = services::materials::create(&db.pool, 4242, &draft)
+        .await
+        .expect("empty description is allowed");
+    assert_eq!(material.description, "");
 }
 
 #[tokio::test]

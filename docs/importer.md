@@ -16,6 +16,7 @@ checks** — see [Verification](#verification) at the end.
 - [Connecting a Telegram account](#connecting-a-telegram-account)
 - [Configuring sources](#configuring-sources)
 - [Parsers](#parsers)
+- [Cataloging: drafts from unstructured posts](#cataloging-drafts-from-unstructured-posts)
 - [AI provider (Mistral)](#ai-provider-mistral)
 - [Attachments](#attachments)
 - [Progress, deduplication and restarts](#progress-deduplication-and-restarts)
@@ -158,11 +159,57 @@ emoji. The field-alias map is editable in the admin panel
 (**Field aliases**, JSON, e.g. `{"title": ["Name", "Title"]}`); invalid maps
 are rejected with a validation error. Missing values are never invented.
 
-The AI parser sends **only the post text** (capped, wrapped as untrusted
-data with injection warnings) to the provider with a strict JSON Schema
-structuring the response; the answer is validated again in Rust. Attachment
-contents are **never** sent to the model (tested). The source text is
-treated as untrusted data throughout.
+The AI parser acts as a **cataloger**, not a rewriter. It sends **only the
+post text** (capped, wrapped as untrusted data with injection warnings)
+plus a bounded **snapshot of the existing catalog** (category names with
+their parent family, existing status names) to the provider with a strict
+JSON Schema; the answer is validated again in Rust. The model maps the post
+onto existing entries, extracts available metadata (title, language, tags,
+version, declared status) and proposes missing catalog entries as
+`category_proposals` — each with a `parent` family name taken from the
+existing catalog (e.g. `"Gemini 4 Neon"` with parent `"Gemini"`). It never
+invents characteristics, compatibility claims or test results, and its
+output never rewrites the source text. Attachment contents are **never**
+sent to the model (tested). The source text is treated as untrusted data
+throughout; an empty post text never triggers an AI call.
+
+## Cataloging: drafts from unstructured posts
+
+The importer's job is to **catalog** material, not to filter it. Missing
+metadata never skips a post — neutral defaults fill every gap at draft
+time (all rules below are covered by integration tests):
+
+- **Title**: the parsed/AI title when present; otherwise the first
+  non-empty line of the source text, else the first attachment file name,
+  else a localized "Untitled" (instance default locale).
+- **Description**: template-mode extraction is verbatim field content (for
+  unstructured posts the preamble IS the original text); a post with fields
+  but no description keeps an **empty** description. AI-mode drafts keep
+  the **original post text verbatim** — AI output never rewrites source
+  content, so the admin reviews exactly what the source said. Descriptions
+  are capped at the catalog limit of 4000 chars (longer texts are cut with
+  a `…` marker).
+- **Status**: an explicitly declared status is matched against existing
+  statuses by name; anything absent or unrecognized falls back to the
+  neutral **"Not tested"** status (found by alias across EN/RU/UK, recreated
+  localized only if an instance deleted it). Arbitrary source text never
+  mints new statuses — no invented verification results.
+- **Categories**: every mentioned category/model name is resolved against
+  the existing catalog (case-insensitive). A missing entry is **created**:
+  under the AI-proposed parent family, else under the longest existing
+  category whose name is a word-boundary prefix of the mention
+  ("Gemini 4 Neon" → child of "Gemini"; "ChatGPT4" stays at the root — no
+  boundary), else at the root. When nothing was mentioned or resolved, the
+  source's **fallback category** applies, else the **"Other"** category
+  (found by alias, created localized when absent). Creation is bounded
+  (10 new categories per group) and commits atomically with the draft — a
+  rolled-back group leaves no orphan categories.
+- **Empty messages** (no text and no attachments) are the only
+  content-based skip, recorded as `empty_content`. Protected `noforwards`
+  content is still never redistributed (`protected_content`).
+- Imports always stay **unpublished drafts**. Publishing requires at least
+  one category and a payload — a file **or** a non-empty description — so
+  text-only prompt materials are publishable while empty cards are not.
 
 ## AI provider (Mistral)
 
@@ -265,8 +312,10 @@ treated as untrusted data throughout.
   `pending`, the run pauses with a recorded reason (`Cancelled` status) and
   the high-water mark does not advance past it, so the next run retries
   automatically once the cause is fixed (tested). Only content properties
-  (invalid AI output after retries, incomplete metadata) fail or skip an
-  item terminally.
+  fail or skip an item terminally: invalid AI output after retries, protected
+  content, or a genuinely empty message (no text, no attachments). Missing
+  metadata is never a skip reason — neutral defaults fill it (see
+  [Cataloging](#cataloging-drafts-from-unstructured-posts)).
 - **AI budget accounting is atomic**: a request is reserved with one
   conditional `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE` (request cap
   and estimated cost checked in the same statement), so concurrent runs
@@ -349,10 +398,23 @@ database. The Pterodactyl egg exposes the three variables as optional.
   whole chat includes them.
 - The MTProto client reads only what the dedicated account can access;
   protected content restrictions are never bypassed.
+- Draft descriptions are capped at the catalog's 4000-character limit;
+  longer source texts are cut with a `…` marker (single Telegram posts are
+  at most 4096 chars, so the loss is bounded; album captions joined together
+  can exceed it). The full original always remains in the source chat.
+- Auto-created categories are bounded at 10 per imported group; beyond the
+  cap, unresolved mentions fall back to the source's fallback category or
+  "Other". The AI catalog snapshot sent to the provider lists at most 100
+  categories (names truncated to 60 chars).
+- A draft card whose description approaches the 4000-character catalog limit
+  can exceed Telegram's 4096 UTF-16 message limit when opened (title, status
+  and footer lines add to it) — a pre-existing catalog-wide constraint that
+  applies to hand-created materials too; shorten the description during
+  review.
 
 ## Verification
 
-Automated (this repo): 250+ unit/integration tests with mock Telegram API
+Automated (this repo): 300+ unit/integration tests with mock Telegram API
 (wiremock), mock MTProto source, mock uploader and mock AI provider —
 covering dedup, restart resume, albums across batches and raw-scan
 boundaries, sparse topic filters, cancellation, archive attacks, AI

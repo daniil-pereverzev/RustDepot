@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(meta.language.as_deref(), Some("ru"));
         assert_eq!(meta.declared_status.as_deref(), Some("Работает"));
         assert!(meta.is_complete());
-        assert!(meta.is_importable());
+        assert!(meta.has_catalog_data());
     }
 
     #[test]
@@ -406,10 +406,14 @@ mod tests {
         assert_eq!(meta.description, None);
         assert!(meta.categories.is_empty());
         assert!(!meta.is_complete());
-        assert!(!meta.is_importable());
+        // Only the declared status was extracted; the pipeline fills neutral
+        // defaults for everything else at draft time (never a skip).
+        assert!(meta.has_catalog_data());
+        assert!(meta.category_names().is_empty());
 
         let meta = parse("");
         assert_eq!(meta, ParsedMeta::default());
+        assert!(!meta.has_catalog_data());
     }
 
     #[test]

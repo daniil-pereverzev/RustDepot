@@ -43,6 +43,9 @@ pub struct ImporterSettings {
     pub max_file_bytes: i64,
     pub price_input_cents_per_mtok: i64,
     pub price_output_cents_per_mtok: i64,
+    /// Instance default locale, used to localize importer-generated
+    /// fallback names (neutral titles, "Other" category, "Not tested").
+    pub default_locale: String,
 }
 
 impl ImporterSettings {
@@ -88,6 +91,7 @@ impl ImporterSettings {
                 DEFAULT_PRICE_OUTPUT_CENTS_PER_MTOK,
             )
             .max(0),
+            default_locale: get(keys::DEFAULT_LOCALE).unwrap_or_else(|| "en".to_string()),
         })
     }
 
@@ -711,6 +715,7 @@ mod tests {
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             price_input_cents_per_mtok: 10,
             price_output_cents_per_mtok: 30,
+            default_locale: "en".to_string(),
         };
         // 1M input tokens = 10 cents; 1M output = 30 cents.
         assert_eq!(settings.estimate_cost_cents(1_000_000, 0), 10);

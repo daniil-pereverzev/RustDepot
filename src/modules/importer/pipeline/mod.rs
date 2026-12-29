@@ -21,6 +21,12 @@
 //! - AI consent: the AI parser runs only when the source allows it, the
 //!   instance enables it, a provider is configured and the daily budget
 //!   allows it; Auto mode never calls AI after a complete template result.
+//! - cataloging: missing metadata never skips a material. Neutral titles,
+//!   empty descriptions, the "Not tested" status and the "Other" category
+//!   (or newly created entries reusing the existing hierarchy) fill the
+//!   gaps; AI output never rewrites source content — drafts keep the
+//!   original post text verbatim for admin review, and imports always stay
+//!   unpublished.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,11 +35,10 @@ use std::time::Duration;
 use sqlx::{Acquire, SqlitePool};
 use tokio_util::sync::CancellationToken;
 
-use crate::database::repositories::categories::CategoryRepo;
 use crate::database::repositories::importer::{ItemRepo, RunRepo, SourceRepo};
-use crate::database::repositories::statuses::StatusRepo;
 use crate::domain::importer::{
-    ImportSource as SourceRow, ItemStatus, RunCounters, RunStatus, RunTrigger, eq_ignore_case,
+    DESCRIPTION_MAX_CHARS, ImportSource as SourceRow, ItemStatus, RunCounters, RunStatus,
+    RunTrigger, TAG_MAX_CHARS, TITLE_MAX_CHARS, VERSION_MAX_CHARS, cap_chars, neutral_title,
 };
 use crate::domain::now_unix;
 use crate::error::{AppError, Result};
@@ -45,7 +50,7 @@ use crate::modules::importer::sources::{
     FetchRequest, ImportSource as SourceClient, SourceError, SourceMessage,
 };
 use crate::services::importer::ImporterSettings;
-use crate::services::materials::{DraftFile, MaterialDraft};
+use crate::services::materials::{DraftFile, MAX_TAGS_PER_MATERIAL, MaterialDraft};
 
 /// Maximum processing attempts per message before it is left failed.
 pub const MAX_ITEM_ATTEMPTS: i64 = 3;
@@ -609,6 +614,22 @@ impl Pipeline {
                 .await;
         }
 
+        // A group with no text and no attachments carries nothing to
+        // catalog; everything else is importable (neutral defaults fill
+        // missing metadata at draft time — absence is never a skip reason).
+        let has_content = group.iter().any(|m| !m.text.trim().is_empty())
+            || group.iter().any(|m| !m.attachments.is_empty());
+        if !has_content {
+            tracing::debug!(
+                source_id = ctx.source.id,
+                message_id = primary.id,
+                "group skipped: empty_content"
+            );
+            return self
+                .skip_group(ctx, &group, &rows, max_id, &content_hash, "empty_content")
+                .await;
+        }
+
         // ---- attachments: download, inspect, upload (network, outside tx) ----
         // Previous file records (left by a crashed or failed attempt) are
         // loaded once; when the group content is provably unchanged, already
@@ -811,8 +832,8 @@ impl Pipeline {
         }
 
         // ---- parsing ----
-        let meta = match self.parse_group(ctx, primary, &extracted_texts).await {
-            ParseOutcome::Meta(meta) => meta,
+        let (meta, origin) = match self.parse_group(ctx, primary, &extracted_texts).await {
+            ParseOutcome::Meta(meta, origin) => (meta, origin),
             ParseOutcome::Defer(reason) => {
                 tracing::debug!(
                     source_id = ctx.source.id,
@@ -836,97 +857,59 @@ impl Pipeline {
             }
             ParseOutcome::Cancelled => return GroupOutcome::Cancelled,
         };
-        if !meta.is_importable() {
-            tracing::debug!(
-                source_id = ctx.source.id,
-                message_id = primary.id,
-                group_len = group.len(),
-                parser_mode = ctx.source.parser_mode().as_str(),
-                "group skipped: incomplete_metadata"
-            );
-            return self
-                .skip_group(
-                    ctx,
-                    &group,
-                    &rows,
-                    max_id,
-                    &content_hash,
-                    "incomplete_metadata",
-                )
-                .await;
-        }
 
-        // ---- category / status resolution against the existing catalog ----
-        // NB: the connection scope ends before the skip await below, so no
-        // pooled connection is held across another database call.
-        let (category_ids, status_id, no_category) = {
-            let mut conn = match self.pool.acquire().await {
-                Ok(conn) => conn,
-                Err(_) => return GroupOutcome::Failed { registered: true },
-            };
-            let categories = match CategoryRepo::list_all(&mut conn).await {
-                Ok(categories) => categories,
-                Err(_) => return GroupOutcome::Failed { registered: true },
-            };
-            let mut ids: Vec<i64> = Vec::new();
-            for name in meta.category_names() {
-                if let Some(category) = categories.iter().find(|c| eq_ignore_case(&c.name, &name))
-                    && !ids.contains(&category.id)
-                {
-                    ids.push(category.id);
-                }
+        // ---- draft assembly: neutral defaults fill every gap ----
+        // Missing title/description/status/category never skips a material:
+        // the importer catalogs unstructured content, it does not filter it.
+        let original_text = original_group_text(&group);
+        let file_names: Vec<String> = group
+            .iter()
+            .flat_map(|m| m.attachments.iter())
+            .filter_map(|a| a.file_name.clone())
+            .collect();
+        let locale = ctx.settings.default_locale.as_str();
+        let title = meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| cap_chars(t, TITLE_MAX_CHARS))
+            .unwrap_or_else(|| neutral_title(&original_text, &file_names, locale));
+        let description = match origin {
+            // Template extraction is verbatim field content (for
+            // unstructured posts the preamble IS the original text); a post
+            // with fields but no description keeps an empty description.
+            MetaOrigin::Template => meta
+                .composed_description()
+                .map(|d| cap_chars(d.trim(), DESCRIPTION_MAX_CHARS)),
+            // AI output never rewrites source content: the draft keeps the
+            // original post text verbatim for admin review.
+            MetaOrigin::Ai => {
+                let text = original_text.trim();
+                (!text.is_empty()).then(|| cap_chars(text, DESCRIPTION_MAX_CHARS))
             }
-            if ids.is_empty()
-                && let Some(fallback) = ctx.source.fallback_category_id
-            {
-                ids.push(fallback);
-            }
-            let no_category = ids.is_empty();
-            let status_id = match &meta.declared_status {
-                Some(declared) => match StatusRepo::list(&mut conn).await {
-                    Ok(statuses) => statuses
-                        .iter()
-                        .find(|s| eq_ignore_case(&s.name, declared))
-                        .map(|s| s.id),
-                    Err(_) => None,
-                },
-                None => None,
-            };
-            (ids, status_id, no_category)
         };
-        if no_category {
-            tracing::debug!(
-                source_id = ctx.source.id,
-                message_id = primary.id,
-                "group skipped: no_category_match"
-            );
-            return self
-                .skip_group(
-                    ctx,
-                    &group,
-                    &rows,
-                    max_id,
-                    &content_hash,
-                    "no_category_match",
-                )
-                .await;
-        }
+        let tags: Vec<String> = meta
+            .tags
+            .iter()
+            .take(MAX_TAGS_PER_MATERIAL)
+            .map(|t| cap_chars(t.trim(), TAG_MAX_CHARS))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let version = meta
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| cap_chars(v, VERSION_MAX_CHARS));
 
-        // ---- atomic commit: draft + item rows + high-water mark ----
+        // ---- atomic commit: catalog resolution + draft + item rows + mark ----
         // Last cancellation checkpoint before any write: a cancelled run
         // never commits a group (rows stay pending for the next run).
         if ctx.cancel.is_cancelled() {
             return GroupOutcome::Cancelled;
         }
-        let draft = MaterialDraft {
-            category_ids,
-            files: draft_files,
-            title: meta.title.clone(),
-            description: meta.composed_description(),
-            version: meta.version.clone(),
-            status_id,
-            tags: meta.tags.clone(),
-        };
+        let requests = meta.category_requests();
         let mut conn = match self.pool.acquire().await {
             Ok(conn) => conn,
             Err(_) => return GroupOutcome::Failed { registered: true },
@@ -934,6 +917,58 @@ impl Pipeline {
         let mut tx = match conn.begin().await {
             Ok(tx) => tx,
             Err(_) => return GroupOutcome::Failed { registered: true },
+        };
+        // Category resolution runs INSIDE the transaction: missing catalog
+        // entries are created atomically with the draft (a rolled-back
+        // group leaves no orphan categories).
+        let category_ids = match crate::services::categories::resolve_import_categories(
+            &mut tx,
+            &requests,
+            ctx.source.fallback_category_id,
+            locale,
+        )
+        .await
+        {
+            Ok(ids) => ids,
+            Err(AppError::Validation(msg)) => {
+                let _ = tx.rollback().await;
+                return self
+                    .skip_group(
+                        ctx,
+                        &group,
+                        &rows,
+                        max_id,
+                        &content_hash,
+                        &format!("invalid_metadata:{msg}"),
+                    )
+                    .await;
+            }
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return GroupOutcome::Failed { registered: true };
+            }
+        };
+        let status_id = match crate::services::statuses::resolve_import_status(
+            &mut tx,
+            meta.declared_status.as_deref(),
+            locale,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return GroupOutcome::Failed { registered: true };
+            }
+        };
+        let draft = MaterialDraft {
+            category_ids,
+            files: draft_files,
+            title: Some(title),
+            description,
+            version,
+            status_id,
+            tags,
         };
         let material =
             match crate::services::materials::create_in_tx(&mut tx, self.owner_id, &draft).await {

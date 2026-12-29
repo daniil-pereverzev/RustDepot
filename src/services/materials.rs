@@ -68,9 +68,11 @@ fn validate_title(title: &str) -> Result<String> {
 
 fn validate_description(description: &str) -> Result<String> {
     let trimmed = description.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 4000 {
+    // Empty descriptions are allowed: a material's payload can be its files
+    // or its title alone (e.g. importer drafts of attachment-only posts).
+    if trimmed.chars().count() > 4000 {
         return Err(AppError::validation(
-            "description must be 1..=4000 characters",
+            "description must be at most 4000 characters",
         ));
     }
     Ok(trimmed.to_string())
@@ -480,12 +482,14 @@ pub async fn set_tags(pool: &SqlitePool, actor_id: i64, id: i64, tags: &[String]
     Ok(())
 }
 
-/// Publish a material. Requires at least one category and one file so users
-/// never see an empty card.
+/// Publish a material. Requires at least one category and some payload —
+/// either a file or a non-empty description — so users never see an empty
+/// card. Text-only materials (e.g. imported prompts without attachments)
+/// are publishable: the card renders the description as an expandable quote.
 pub async fn publish(pool: &SqlitePool, actor_id: i64, id: i64) -> Result<()> {
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
-    MaterialRepo::require(&mut tx, id).await?;
+    let material = MaterialRepo::require(&mut tx, id).await?;
     let categories = MaterialRepo::list_category_ids(&mut tx, id).await?;
     if categories.is_empty() {
         return Err(AppError::validation(
@@ -493,9 +497,9 @@ pub async fn publish(pool: &SqlitePool, actor_id: i64, id: i64) -> Result<()> {
         ));
     }
     let files = MaterialRepo::list_files(&mut tx, id).await?;
-    if files.is_empty() {
+    if files.is_empty() && material.description.trim().is_empty() {
         return Err(AppError::validation(
-            "material needs at least one file before publishing",
+            "material needs at least one file or a non-empty description before publishing",
         ));
     }
     MaterialRepo::set_published(&mut tx, id, true).await?;

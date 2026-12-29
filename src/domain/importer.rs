@@ -265,10 +265,20 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 // ----- unified parser result -----
 
+/// One catalog placement request: a mentioned category/model name and, when
+/// known, the existing family it belongs to (e.g. "Gemini 4 Neon" with
+/// parent "Gemini"). The pipeline resolves each request against the existing
+/// catalog, creating the missing entry under the resolved parent when needed.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CategoryProposal {
+    pub name: String,
+    pub parent: Option<String>,
+}
+
 /// The single metadata format both parsers (template and AI) produce and the
 /// single pipeline consumes. Missing values stay `None`/empty: nothing is
-/// ever invented. `providers`, `models` and `categories` are all resolved
-/// against existing catalog categories by name (case-insensitive).
+/// ever invented by the parsers; the pipeline fills neutral defaults
+/// (title/category/status) at draft time instead of skipping the material.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParsedMeta {
     pub title: Option<String>,
@@ -276,6 +286,10 @@ pub struct ParsedMeta {
     pub categories: Vec<String>,
     pub providers: Vec<String>,
     pub models: Vec<String>,
+    /// Catalog placement proposals with an optional parent family. The AI
+    /// parser fills these; the template parser only produces flat names.
+    #[serde(default)]
+    pub proposals: Vec<CategoryProposal>,
     /// Detected/declared language (ru/uk/en/...); informational.
     pub language: Option<String>,
     pub tags: Vec<String>,
@@ -294,25 +308,57 @@ pub fn eq_ignore_case(a: &str, b: &str) -> bool {
 }
 
 impl ParsedMeta {
-    /// All category-like names (categories + providers + models), deduped
-    /// case-insensitively, in stable order.
-    pub fn category_names(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+    /// All catalog placement requests: AI proposals (with their parent
+    /// family) first, then flat category/provider/model names without a
+    /// parent, deduped case-insensitively by name (a proposal wins over a
+    /// flat mention of the same name).
+    pub fn category_requests(&self) -> Vec<CategoryProposal> {
+        let mut out: Vec<CategoryProposal> = Vec::new();
+        for proposal in &self.proposals {
+            let name = proposal.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if !out
+                .iter()
+                .any(|existing| eq_ignore_case(&existing.name, name))
+            {
+                out.push(CategoryProposal {
+                    name: name.to_string(),
+                    parent: proposal.parent.clone(),
+                });
+            }
+        }
         for name in self
             .categories
             .iter()
             .chain(self.providers.iter())
             .chain(self.models.iter())
         {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
+            let name = name.trim();
+            if name.is_empty() {
                 continue;
             }
-            if !out.iter().any(|existing| eq_ignore_case(existing, trimmed)) {
-                out.push(trimmed.to_string());
+            if !out
+                .iter()
+                .any(|existing| eq_ignore_case(&existing.name, name))
+            {
+                out.push(CategoryProposal {
+                    name: name.to_string(),
+                    parent: None,
+                });
             }
         }
         out
+    }
+
+    /// All category-like names (requests), deduped case-insensitively, in
+    /// stable order.
+    pub fn category_names(&self) -> Vec<String> {
+        self.category_requests()
+            .into_iter()
+            .map(|r| r.name)
+            .collect()
     }
 
     /// Description actually stored on the material: the description field
@@ -346,15 +392,94 @@ impl ParsedMeta {
             && !self.category_names().is_empty()
     }
 
-    /// Minimum viable data for creating a catalog draft: a title and a
-    /// non-empty composed description (the catalog requires both).
-    pub fn is_importable(&self) -> bool {
+    /// Whether the parser extracted any cataloging value at all (used in
+    /// Auto mode to decide whether the AI result stands over the template
+    /// result). Missing fields are filled with neutral defaults at draft
+    /// time, so "no data" never means "skip the material".
+    pub fn has_catalog_data(&self) -> bool {
         self.title
             .as_deref()
             .map(str::trim)
             .is_some_and(|t| !t.is_empty())
-            && self.composed_description().is_some()
+            || !self.category_names().is_empty()
+            || !self.tags.is_empty()
+            || self
+                .declared_status
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            || self
+                .version
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty())
     }
+}
+
+// ----- neutral draft defaults (pure logic) -----
+
+/// Catalog field limits mirrored from `services::materials` validation.
+pub const TITLE_MAX_CHARS: usize = 200;
+pub const DESCRIPTION_MAX_CHARS: usize = 4000;
+pub const TAG_MAX_CHARS: usize = 40;
+pub const VERSION_MAX_CHARS: usize = 60;
+
+/// Truncate to at most `max` chars (Unicode-safe), appending '…' when cut.
+pub fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Localized fallback names as [en, ru, uk] triplets — the same pattern the
+/// database seed uses, so importer-created entries match seeded instances.
+pub const UNTITLED_NAMES: [&str; 3] = ["Untitled", "Без названия", "Без назви"];
+pub const OTHER_CATEGORY_NAMES: [&str; 3] = ["Other models", "Другие модели", "Інші моделі"];
+pub const NOT_TESTED_STATUS_NAMES: [&str; 3] = ["Not tested", "Не протестировано", "Не тестовано"];
+
+/// Case-insensitive name aliases matched against EXISTING catalog entries
+/// before creating a fallback entry (instances may have renamed seeds).
+pub const OTHER_CATEGORY_ALIASES: &[&str] = &[
+    "other",
+    "other models",
+    "другие",
+    "другие модели",
+    "прочее",
+    "інші",
+    "інші моделі",
+    "інше",
+];
+pub const NOT_TESTED_STATUS_ALIASES: &[&str] = &["not tested", "не протестировано", "не тестовано"];
+
+/// Pick the name for the given locale from an [en, ru, uk] triplet.
+pub fn pick_localized<'a>(locale: &str, names: &'a [&str; 3]) -> &'a str {
+    match locale {
+        "ru" => names[1],
+        "uk" => names[2],
+        _ => names[0],
+    }
+}
+
+/// Neutral material title when the parsers extracted none: the first
+/// non-empty line of the source text (real content, never invented), else
+/// the first attachment file name, else a localized "Untitled".
+pub fn neutral_title(text: &str, file_names: &[String], locale: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return cap_chars(trimmed, TITLE_MAX_CHARS);
+        }
+    }
+    for name in file_names {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return cap_chars(trimmed, TITLE_MAX_CHARS);
+        }
+    }
+    pick_localized(locale, &UNTITLED_NAMES).to_string()
 }
 
 // ----- row structs -----
@@ -625,6 +750,24 @@ mod tests {
     }
 
     #[test]
+    fn category_requests_prefer_proposal_parents() {
+        let meta = ParsedMeta {
+            categories: vec!["Gemini 4 Neon".to_string(), "Claude".to_string()],
+            proposals: vec![CategoryProposal {
+                name: "gemini 4 neon".to_string(),
+                parent: Some("Gemini".to_string()),
+            }],
+            ..Default::default()
+        };
+        let requests = meta.category_requests();
+        assert_eq!(requests.len(), 2, "case-insensitive dedup by name");
+        assert_eq!(requests[0].name, "gemini 4 neon");
+        assert_eq!(requests[0].parent.as_deref(), Some("Gemini"));
+        assert_eq!(requests[1].name, "Claude");
+        assert_eq!(requests[1].parent, None);
+    }
+
+    #[test]
     fn parsed_meta_composed_description() {
         let mut meta = ParsedMeta::default();
         assert_eq!(meta.composed_description(), None);
@@ -643,15 +786,54 @@ mod tests {
     fn parsed_meta_completeness() {
         let mut meta = ParsedMeta::default();
         assert!(!meta.is_complete());
-        assert!(!meta.is_importable());
+        assert!(!meta.has_catalog_data());
         meta.title = Some("T".to_string());
         assert!(!meta.is_complete(), "no category names yet");
-        assert!(!meta.is_importable(), "no description yet");
+        assert!(meta.has_catalog_data());
         meta.models = vec!["Claude".to_string()];
         assert!(meta.is_complete());
-        assert!(!meta.is_importable());
-        meta.description = Some("D".to_string());
-        assert!(meta.is_importable());
+    }
+
+    #[test]
+    fn cap_chars_truncates_on_char_boundaries() {
+        assert_eq!(cap_chars("short", 10), "short");
+        let long = "x".repeat(50);
+        let capped = cap_chars(&long, 10);
+        assert_eq!(capped.chars().count(), 10);
+        assert!(capped.ends_with('…'));
+        // Multibyte-safe: Cyrillic chars count as one each.
+        let cyrillic = "я".repeat(50);
+        assert_eq!(cap_chars(&cyrillic, 5).chars().count(), 5);
+        assert_eq!(cap_chars("", 5), "");
+    }
+
+    #[test]
+    fn neutral_title_falls_back_through_real_content() {
+        let files = vec!["prompt.txt".to_string()];
+        // First non-empty line of the source text wins.
+        assert_eq!(
+            neutral_title("\n  First line  \nsecond", &files, "en"),
+            "First line"
+        );
+        // No text: the first file name.
+        assert_eq!(neutral_title("", &files, "en"), "prompt.txt");
+        assert_eq!(neutral_title("   ", &[String::new()], "ru"), "Без названия");
+        assert_eq!(neutral_title("", &[], "uk"), "Без назви");
+        assert_eq!(neutral_title("", &[], "en"), "Untitled");
+        // Long lines are capped to the catalog title limit.
+        let long = "y".repeat(500);
+        assert_eq!(
+            neutral_title(&long, &[], "en").chars().count(),
+            TITLE_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn pick_localized_selects_triplet() {
+        assert_eq!(pick_localized("en", &OTHER_CATEGORY_NAMES), "Other models");
+        assert_eq!(pick_localized("ru", &OTHER_CATEGORY_NAMES), "Другие модели");
+        assert_eq!(pick_localized("uk", &OTHER_CATEGORY_NAMES), "Інші моделі");
+        assert_eq!(pick_localized("de", &OTHER_CATEGORY_NAMES), "Other models");
     }
 
     #[test]

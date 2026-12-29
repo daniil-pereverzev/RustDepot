@@ -359,6 +359,7 @@
   "admin.imp.reason_incomplete_metadata": "неполные метаданные (нет названия или описания)",
   "admin.imp.reason_no_category_match": "нет подходящей категории (и не задана резервная)",
   "admin.imp.reason_protected_content": "защищённый контент (noforwards)",
+  "admin.imp.reason_empty_content": "пустое сообщение (нет текста и вложений)",
   "admin.imp.reason_album_merged": "объединено в альбом",
   "admin.imp.reason_source_edited": "источник изменён после импорта",
   "admin.imp.reason_ai_not_consented": "AI не разрешён для этого источника",

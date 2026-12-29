@@ -359,6 +359,7 @@
   "admin.imp.reason_incomplete_metadata": "неповні метадані (немає назви або опису)",
   "admin.imp.reason_no_category_match": "немає відповідної категорії (і не задано резервну)",
   "admin.imp.reason_protected_content": "захищений контент (noforwards)",
+  "admin.imp.reason_empty_content": "порожнє повідомлення (немає тексту та вкладень)",
   "admin.imp.reason_album_merged": "об'єднано в альбом",
   "admin.imp.reason_source_edited": "джерело змінено після імпорту",
   "admin.imp.reason_ai_not_consented": "AI не дозволено для цього джерела",

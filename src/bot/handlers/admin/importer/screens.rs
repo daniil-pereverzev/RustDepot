@@ -589,6 +589,7 @@ fn localize_reason_code(r: &crate::bot::rendering::Renderer<'_>, code: &str) -> 
     let key = match code {
         "incomplete_metadata" => "admin.imp.reason_incomplete_metadata",
         "no_category_match" => "admin.imp.reason_no_category_match",
+        "empty_content" => "admin.imp.reason_empty_content",
         "protected_content" => "admin.imp.reason_protected_content",
         "album_merged" => "admin.imp.reason_album_merged",
         "source_edited" => "admin.imp.reason_source_edited",

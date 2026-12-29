@@ -359,6 +359,7 @@
   "admin.imp.reason_incomplete_metadata": "incomplete metadata (missing title or description)",
   "admin.imp.reason_no_category_match": "no matching category (and no fallback configured)",
   "admin.imp.reason_protected_content": "protected content (noforwards)",
+  "admin.imp.reason_empty_content": "empty message (no text and no attachments)",
   "admin.imp.reason_album_merged": "merged into album",
   "admin.imp.reason_source_edited": "source edited after import",
   "admin.imp.reason_ai_not_consented": "AI not allowed for this source",

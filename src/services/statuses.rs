@@ -1,9 +1,12 @@
 //! Verification status management.
 
-use sqlx::{Acquire, SqlitePool};
+use sqlx::{Acquire, SqliteConnection, SqlitePool};
 
 use crate::database::repositories::statuses::StatusRepo;
 use crate::domain::Status;
+use crate::domain::importer::{
+    NOT_TESTED_STATUS_ALIASES, NOT_TESTED_STATUS_NAMES, eq_ignore_case, pick_localized,
+};
 use crate::error::{AppError, Result};
 
 use super::{MoveDirection, reordered_ids};
@@ -110,6 +113,54 @@ pub fn validate_name(name: &str) -> Result<String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Resolve the importer's declared status against the existing statuses.
+///
+/// - an exact (case-insensitive) match is reused;
+/// - anything else — absent or unrecognized — falls back to the neutral
+///   "Not tested" status (found by alias across locales), so unknown
+///   material is never labeled with an invented verification result;
+/// - arbitrary declared names are NEVER created as new statuses (that
+///   would let source text mint verification claims); the neutral default
+///   itself is recreated localized only when an instance deleted it.
+///
+/// Tx-composable: runs inside the caller's transaction.
+pub async fn resolve_import_status(
+    conn: &mut SqliteConnection,
+    declared: Option<&str>,
+    locale: &str,
+) -> Result<Option<i64>> {
+    let statuses = StatusRepo::list(conn).await?;
+    if let Some(declared) = declared.map(str::trim).filter(|d| !d.is_empty())
+        && let Some(status) = statuses.iter().find(|s| eq_ignore_case(&s.name, declared))
+    {
+        return Ok(Some(status.id));
+    }
+    if let Some(status) = statuses.iter().find(|s| {
+        NOT_TESTED_STATUS_ALIASES
+            .iter()
+            .any(|alias| eq_ignore_case(alias, &s.name))
+    }) {
+        return Ok(Some(status.id));
+    }
+    // Safety net for instances where the seeded default was renamed or
+    // deleted: recreate the neutral status, never a declared one.
+    let name = pick_localized(locale, &NOT_TESTED_STATUS_NAMES);
+    let max_pos = sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(position), 0) FROM statuses")
+        .fetch_one(&mut *conn)
+        .await?;
+    match StatusRepo::create(conn, name, max_pos + 10).await {
+        Ok(status) => Ok(Some(status.id)),
+        Err(err) => {
+            // UNIQUE(name): a concurrent run recreated it first — reuse.
+            let statuses = StatusRepo::list(conn).await?;
+            if let Some(status) = statuses.iter().find(|s| eq_ignore_case(&s.name, name)) {
+                return Ok(Some(status.id));
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Move a status up/down in the display order. Positions are normalized to

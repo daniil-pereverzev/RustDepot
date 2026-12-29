@@ -1,9 +1,13 @@
 //! Category management: creation, editing, safe deletion, reordering.
 //! Cycle prevention is enforced here (never in handlers).
 
-use sqlx::{Acquire, SqlitePool};
+use sqlx::{Acquire, SqliteConnection, SqlitePool};
 
 use crate::database::repositories::categories::CategoryRepo;
+use crate::domain::importer::{
+    CategoryProposal, OTHER_CATEGORY_ALIASES, OTHER_CATEGORY_NAMES, cap_chars, eq_ignore_case,
+    pick_localized,
+};
 use crate::domain::{Category, CategoryAdminView};
 use crate::error::{AppError, Result};
 
@@ -308,4 +312,202 @@ pub async fn reorder(
 pub async fn admin_list(pool: &SqlitePool) -> Result<Vec<CategoryAdminView>> {
     let mut conn = pool.acquire().await?;
     CategoryRepo::list_admin_views(&mut conn).await
+}
+
+// ----- importer catalog resolution (tx-composable, called by the pipeline) -----
+
+/// Maximum new categories one import group may create (spam bound).
+const MAX_CREATED_PER_GROUP: usize = 10;
+
+/// Resolve the importer's catalog placement requests against the existing
+/// catalog, CREATING missing entries so unstructured material is never
+/// dropped for lack of a pre-existing category:
+///
+/// - an exact (case-insensitive) name match is reused;
+/// - otherwise the entry is created under the requested parent family
+///   (a missing family is created one level, at the root or under its own
+///   prefix family), or under the longest existing category whose name is
+///   a word-boundary prefix of the mention ("Gemini 4 Neon" → child of
+///   "Gemini"), or at the root when no family matches;
+/// - when nothing was requested or resolved, the source's fallback category
+///   applies, else the "Other" category (found by alias, created localized
+///   when absent).
+///
+/// Runs inside the caller's transaction so category creation commits
+/// atomically with the material draft. Creations are bounded
+/// ([`MAX_CREATED_PER_GROUP`]) so a spammy source cannot flood the catalog.
+pub async fn resolve_import_categories(
+    conn: &mut SqliteConnection,
+    requests: &[CategoryProposal],
+    fallback_category_id: Option<i64>,
+    locale: &str,
+) -> Result<Vec<i64>> {
+    let known = CategoryRepo::list_all(conn).await?;
+    let mut resolver = ImportResolver {
+        conn,
+        known,
+        created: 0,
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    for request in requests {
+        if let Some(id) = resolver
+            .resolve(&request.name, request.parent.as_deref())
+            .await?
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty()
+        && let Some(fallback) = fallback_category_id
+    {
+        if resolver.known.iter().any(|c| c.id == fallback) {
+            ids.push(fallback);
+        } else {
+            tracing::warn!(fallback, "import fallback category no longer exists");
+        }
+    }
+    if ids.is_empty() {
+        ids.push(resolver.other_category(locale).await?);
+    }
+    Ok(ids)
+}
+
+struct ImportResolver<'a> {
+    conn: &'a mut SqliteConnection,
+    /// Mirror of the categories table, updated with every creation so
+    /// later requests in the same group see earlier ones.
+    known: Vec<Category>,
+    created: usize,
+}
+
+impl ImportResolver<'_> {
+    fn find_by_name(&self, name: &str) -> Option<i64> {
+        self.known
+            .iter()
+            .find(|c| eq_ignore_case(&c.name, name))
+            .map(|c| c.id)
+    }
+
+    /// Longest existing category whose name is a word-boundary prefix of
+    /// the mention (case-insensitive): "gemini 4 neon" → "Gemini", while
+    /// "chatgpt4" does NOT nest under "ChatGPT" (no boundary).
+    fn family_prefix(&self, name: &str) -> Option<i64> {
+        let lowered = name.to_lowercase();
+        self.known
+            .iter()
+            .filter(|c| {
+                let candidate = c.name.to_lowercase();
+                lowered.len() > candidate.len()
+                    && lowered.starts_with(&candidate)
+                    && lowered[candidate.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| !ch.is_alphanumeric())
+            })
+            .max_by_key(|c| c.name.chars().count())
+            .map(|c| c.id)
+    }
+
+    /// Resolve one mention: reuse an exact match, else create the entry
+    /// under the hinted family (itself resolved one level), the prefix
+    /// family, or the root.
+    async fn resolve(&mut self, name: &str, parent_hint: Option<&str>) -> Result<Option<i64>> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        if let Some(id) = self.find_by_name(name) {
+            return Ok(Some(id));
+        }
+        if self.created >= MAX_CREATED_PER_GROUP {
+            tracing::warn!(name, "import category creation cap reached");
+            return Ok(None);
+        }
+        let mut parent_id = match parent_hint.map(str::trim).filter(|h| !h.is_empty()) {
+            Some(hint) => self.resolve_family(hint).await?,
+            None => None,
+        };
+        if parent_id.is_none() {
+            parent_id = self.family_prefix(name);
+        }
+        let category = self.create_category(parent_id, name).await?;
+        Ok(Some(category.id))
+    }
+
+    /// Resolve a parent family mention one level: exact match, else create
+    /// it at the root or under its own prefix family. Proposals carry a
+    /// single parent name, so no deeper chains are possible.
+    async fn resolve_family(&mut self, name: &str) -> Result<Option<i64>> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        if let Some(id) = self.find_by_name(name) {
+            return Ok(Some(id));
+        }
+        if self.created >= MAX_CREATED_PER_GROUP {
+            tracing::warn!(name, "import category creation cap reached");
+            return Ok(None);
+        }
+        let parent_id = self.family_prefix(name);
+        let category = self.create_category(parent_id, name).await?;
+        Ok(Some(category.id))
+    }
+
+    async fn create_category(&mut self, parent_id: Option<i64>, name: &str) -> Result<Category> {
+        let name = validate_name(&cap_chars(name, 100))?;
+        let position = CategoryRepo::max_sibling_position(self.conn, parent_id).await? + 10;
+        match CategoryRepo::create(self.conn, parent_id, &name, "", position).await {
+            Ok(category) => {
+                let icons = super::emoji::design_icons(self.conn).await?;
+                super::emoji::apply_category_default(self.conn, &icons, &category).await?;
+                let category = CategoryRepo::require(self.conn, category.id).await?;
+                self.known.push(category.clone());
+                self.created += 1;
+                tracing::info!(
+                    category_id = category.id,
+                    parent_id,
+                    name = %category.name,
+                    "import created a missing catalog category"
+                );
+                Ok(category)
+            }
+            Err(err) => {
+                // Unique index on (parent_id, name): a concurrent run may
+                // have created the same entry first — reuse it if present.
+                self.known = CategoryRepo::list_all(self.conn).await?;
+                if let Some(existing) = self
+                    .known
+                    .iter()
+                    .find(|c| c.parent_id == parent_id && eq_ignore_case(&c.name, &name))
+                {
+                    return Ok(existing.clone());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// The "Other" catch-all category: an existing alias match (root
+    /// preferred), else a localized creation.
+    async fn other_category(&mut self, locale: &str) -> Result<i64> {
+        let is_other = |c: &Category| {
+            OTHER_CATEGORY_ALIASES
+                .iter()
+                .any(|alias| eq_ignore_case(alias, &c.name))
+        };
+        let existing = self
+            .known
+            .iter()
+            .find(|c| c.parent_id.is_none() && is_other(c))
+            .or_else(|| self.known.iter().find(|c| is_other(c)))
+            .map(|c| c.id);
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let name = pick_localized(locale, &OTHER_CATEGORY_NAMES);
+        let category = self.create_category(None, name).await?;
+        Ok(category.id)
+    }
 }

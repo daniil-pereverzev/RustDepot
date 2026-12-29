@@ -76,7 +76,12 @@ src/
                           importer-telegram; see docs/importer.md)
       mod.rs              lifecycle wiring (source connect, scheduler, runs)
       pipeline.rs         fetch → parse → attachments → draft; dedup, restart
-                          resume, album grouping, atomic per-group commits
+                          resume, album grouping, atomic per-group commits;
+                          cataloging defaults (neutral title, empty
+                          description, "Not tested" status, "Other" category,
+                          missing-category creation reusing the hierarchy) —
+                          missing metadata never skips a material; AI output
+                          never rewrites source text (drafts keep it verbatim)
       runner.rs           run registry, per-source overlap guard, global
                           concurrency bound, cancel tokens
       scheduler.rs        per-source manual/interval/daily schedules

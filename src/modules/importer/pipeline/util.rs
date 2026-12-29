@@ -59,6 +59,18 @@ pub(crate) fn drain_groups(
     groups
 }
 
+/// The group's original source text, verbatim: every member text (ends
+/// trimmed) joined with a blank line. This is what the draft preserves for
+/// admin review — parsers never rewrite it.
+pub(crate) fn original_group_text(group: &[SourceMessage]) -> String {
+    group
+        .iter()
+        .filter(|m| !m.text.trim().is_empty())
+        .map(|m| m.text.trim())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Append one extracted TXT/MD text to the parser input within the TOTAL
 /// extraction budget (`max_total_text_bytes`). The cut always lands on a
 /// UTF-8 char boundary; text beyond the budget is dropped from the parser
