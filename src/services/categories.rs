@@ -319,23 +319,150 @@ pub async fn admin_list(pool: &SqlitePool) -> Result<Vec<CategoryAdminView>> {
 /// Maximum new categories one import group may create (spam bound).
 const MAX_CREATED_PER_GROUP: usize = 10;
 
-/// Resolve the importer's catalog placement requests against the existing
-/// catalog, CREATING missing entries so unstructured material is never
-/// dropped for lack of a pre-existing category:
+/// Recognized model families and their aliases. This is deliberately a
+/// conservative catalog-creation allowlist: an arbitrary existing category
+/// (or an AI parent hint) must never authorize new root families.
+const MODEL_FAMILY_ALIASES: &[(&str, &str)] = &[
+    ("chatgpt", "ChatGPT"),
+    ("gpt", "ChatGPT"),
+    ("openai", "ChatGPT"),
+    ("claude", "Claude"),
+    ("opus", "Claude"),
+    ("sonnet", "Claude"),
+    ("haiku", "Claude"),
+    ("gemini", "Gemini"),
+    ("glm", "GLM"),
+    ("chatglm", "GLM"),
+    ("deepseek", "DeepSeek"),
+    ("qwen", "Qwen"),
+    ("qwq", "Qwen"),
+    ("mistral", "Mistral"),
+    ("mixtral", "Mistral"),
+    ("grok", "Grok"),
+    ("kimi", "Kimi"),
+    ("llama", "Llama"),
+];
+
+/// Natural-language words that must never appear in an auto-created model
+/// variant. Model names themselves (family + numeric/edition suffix) do not
+/// need these words; their presence is a strong prompt-text signal.
+const PROMPT_WORDS: &[&str] = &[
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "assistant",
+    "at",
+    "be",
+    "bot",
+    "by",
+    "for",
+    "from",
+    "hand",
+    "has",
+    "have",
+    "i",
+    "ignore",
+    "in",
+    "instructions",
+    "is",
+    "it",
+    "me",
+    "my",
+    "not",
+    "of",
+    "on",
+    "or",
+    "previous",
+    "prompt",
+    "right",
+    "system",
+    "that",
+    "the",
+    "this",
+    "to",
+    "user",
+    "we",
+    "what",
+    "who",
+    "with",
+    "you",
+    "your",
+];
+
+/// Strip list/Markdown/emoji decorations without changing the model spelling
+/// itself ("✨ Gemini-4-Neon" → "Gemini-4-Neon").
+fn clean_model_name(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ',' | ';' | ':' | '!' | '?' | '…' | '»' | '"' | '\'' | ')' | ']' | '}'
+                )
+        });
+    if cleaned.is_empty() || cleaned.chars().count() > 100 {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// Return the recognized canonical family for a model name. A numeric
+/// suffix is a family boundary too (ChatGPT4 → ChatGPT), while an alphabetic
+/// continuation is not (ChatGPTfoo does not match ChatGPT).
+fn known_model_family(name: &str) -> Option<&'static str> {
+    let lowered = name.to_lowercase();
+    MODEL_FAMILY_ALIASES
+        .iter()
+        .filter(|(alias, _)| {
+            lowered.strip_prefix(alias).is_some_and(|rest| {
+                rest.is_empty() || rest.chars().next().is_some_and(|ch| !ch.is_alphabetic())
+            })
+        })
+        .max_by_key(|(alias, _)| alias.len())
+        .map(|(_, family)| *family)
+}
+
+/// Conservative creation gate for a NEW category. Existing exact matches
+/// never pass through here. A new entry must be an ASCII model-style variant
+/// with a numeric version/edition, bounded length and no prompt language.
+fn is_creatable_model_variant(name: &str, family: &str) -> bool {
+    if !name.is_ascii()
+        || eq_ignore_case(name, family)
+        || !name.chars().any(|c| c.is_ascii_digit())
+        || name.split_whitespace().count() > 4
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+' | '/'))
+    {
+        return false;
+    }
+    !name.split_whitespace().any(|token| {
+        let word = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_lowercase();
+        PROMPT_WORDS.contains(&word.as_str())
+    })
+}
+
+/// Resolve importer placement requests against the existing catalog.
 ///
-/// - an exact (case-insensitive) name match is reused;
-/// - otherwise the entry is created under the requested parent family
-///   (a missing family is created one level, at the root or under its own
-///   prefix family), or under the longest existing category whose name is
-///   a word-boundary prefix of the mention ("Gemini 4 Neon" → child of
-///   "Gemini"), or at the root when no family matches;
-/// - when nothing was requested or resolved, the source's fallback category
-///   applies, else the "Other" category (found by alias, created localized
-///   when absent).
+/// - an exact (case-insensitive) existing category is reused;
+/// - a NEW entry is created only for a canonical allowlisted root family or
+///   as a conservative numeric/edition variant of a RECOGNIZED root family
+///   that already exists in the catalog (AI parent hints may select the
+///   existing root, but never create one); arbitrary roots and parents are
+///   never created;
+/// - rejected/unknown mentions create nothing. When no mention was made at
+///   all, the source fallback applies; otherwise the material uses "Other".
 ///
-/// Runs inside the caller's transaction so category creation commits
+/// Runs inside the caller's transaction so any allowed creation commits
 /// atomically with the material draft. Creations are bounded
-/// ([`MAX_CREATED_PER_GROUP`]) so a spammy source cannot flood the catalog.
+/// ([`MAX_CREATED_PER_GROUP`]).
 pub async fn resolve_import_categories(
     conn: &mut SqliteConnection,
     requests: &[CategoryProposal],
@@ -348,6 +475,7 @@ pub async fn resolve_import_categories(
         known,
         created: 0,
     };
+    let had_requests = !requests.is_empty();
     let mut ids: Vec<i64> = Vec::new();
     for request in requests {
         if let Some(id) = resolver
@@ -359,6 +487,7 @@ pub async fn resolve_import_categories(
         }
     }
     if ids.is_empty()
+        && !had_requests
         && let Some(fallback) = fallback_category_id
     {
         if resolver.known.iter().any(|c| c.id == fallback) {
@@ -389,69 +518,87 @@ impl ImportResolver<'_> {
             .map(|c| c.id)
     }
 
-    /// Longest existing category whose name is a word-boundary prefix of
-    /// the mention (case-insensitive): "gemini 4 neon" → "Gemini", while
-    /// "chatgpt4" does NOT nest under "ChatGPT" (no boundary).
-    fn family_prefix(&self, name: &str) -> Option<i64> {
-        let lowered = name.to_lowercase();
+    /// Find an EXISTING ROOT category of the recognized canonical family.
+    /// Version/variant categories never become parents of later versions:
+    /// siblings stay under the root family. An AI hint may select a matching
+    /// root but can never create or authorize another family.
+    fn existing_family(&self, family: &str, parent_hint: Option<&str>) -> Option<i64> {
+        let is_root_family =
+            |c: &Category| c.parent_id.is_none() && known_model_family(&c.name) == Some(family);
+        if let Some(hint) = parent_hint.map(str::trim).filter(|hint| !hint.is_empty())
+            && let Some(category) = self
+                .known
+                .iter()
+                .find(|c| is_root_family(c) && eq_ignore_case(&c.name, hint))
+        {
+            return Some(category.id);
+        }
         self.known
             .iter()
-            .filter(|c| {
-                let candidate = c.name.to_lowercase();
-                lowered.len() > candidate.len()
-                    && lowered.starts_with(&candidate)
-                    && lowered[candidate.len()..]
-                        .chars()
-                        .next()
-                        .is_some_and(|ch| !ch.is_alphanumeric())
-            })
-            .max_by_key(|c| c.name.chars().count())
+            .find(|c| is_root_family(c) && eq_ignore_case(&c.name, family))
+            .or_else(|| self.known.iter().find(|c| is_root_family(c)))
             .map(|c| c.id)
     }
 
-    /// Resolve one mention: reuse an exact match, else create the entry
-    /// under the hinted family (itself resolved one level), the prefix
-    /// family, or the root.
+    /// Resolve one mention. Exact existing categories are reused. New
+    /// categories are created only for canonical allowlisted root families or
+    /// conservative variants of a recognized root family already present;
+    /// everything else returns `None` so the caller can use "Other" without
+    /// minting prompt-text categories.
     async fn resolve(&mut self, name: &str, parent_hint: Option<&str>) -> Result<Option<i64>> {
-        let name = name.trim();
-        if name.is_empty() {
+        let raw = name.trim();
+        if raw.is_empty() {
             return Ok(None);
         }
-        if let Some(id) = self.find_by_name(name) {
+        if let Some(id) = self.find_by_name(raw) {
             return Ok(Some(id));
         }
-        if self.created >= MAX_CREATED_PER_GROUP {
-            tracing::warn!(name, "import category creation cap reached");
+        let Some(name) = clean_model_name(raw) else {
             return Ok(None);
-        }
-        let mut parent_id = match parent_hint.map(str::trim).filter(|h| !h.is_empty()) {
-            Some(hint) => self.resolve_family(hint).await?,
-            None => None,
         };
-        if parent_id.is_none() {
-            parent_id = self.family_prefix(name);
-        }
-        let category = self.create_category(parent_id, name).await?;
-        Ok(Some(category.id))
-    }
-
-    /// Resolve a parent family mention one level: exact match, else create
-    /// it at the root or under its own prefix family. Proposals carry a
-    /// single parent name, so no deeper chains are possible.
-    async fn resolve_family(&mut self, name: &str) -> Result<Option<i64>> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Ok(None);
-        }
-        if let Some(id) = self.find_by_name(name) {
+        if let Some(id) = self.find_by_name(&name)
+            && known_model_family(&name).is_some()
+        {
             return Ok(Some(id));
         }
+        let Some(family) = known_model_family(&name) else {
+            tracing::debug!(name, "import category rejected: unrecognized model family");
+            return Ok(None);
+        };
+        if eq_ignore_case(&name, family) {
+            // A canonical family from the allowlist may be (re)created at the
+            // root. Aliases and arbitrary strings never take this path.
+            if let Some(id) = self.existing_family(family, parent_hint) {
+                return Ok(Some(id));
+            }
+            if self.created >= MAX_CREATED_PER_GROUP {
+                tracing::warn!(name, "import category creation cap reached");
+                return Ok(None);
+            }
+            let category = self.create_category(None, &name).await?;
+            return Ok(Some(category.id));
+        }
+        if !is_creatable_model_variant(&name, family) {
+            tracing::debug!(
+                name,
+                family,
+                "import category rejected: not a model variant"
+            );
+            return Ok(None);
+        }
+        let Some(parent_id) = self.existing_family(family, parent_hint) else {
+            tracing::debug!(
+                name,
+                family,
+                "import category rejected: family is absent from the catalog"
+            );
+            return Ok(None);
+        };
         if self.created >= MAX_CREATED_PER_GROUP {
             tracing::warn!(name, "import category creation cap reached");
             return Ok(None);
         }
-        let parent_id = self.family_prefix(name);
-        let category = self.create_category(parent_id, name).await?;
+        let category = self.create_category(Some(parent_id), &name).await?;
         Ok(Some(category.id))
     }
 

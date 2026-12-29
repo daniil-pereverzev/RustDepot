@@ -23,6 +23,7 @@ checks** — see [Verification](#verification) at the end.
 - [Schedules](#schedules)
 - [Admin UI](#admin-ui)
 - [Configuration reference](#configuration-reference)
+- [One-time category cleanup](#one-time-category-cleanup)
 - [Limitations](#limitations)
 - [Verification](#verification)
 
@@ -174,11 +175,14 @@ only, never contents), the **source chat/topic label** and a bounded
 family, existing status names) to the provider with a strict JSON Schema;
 the answer is validated again in Rust. The model maps the post onto existing
 entries, extracts available metadata (title, language, tags, version,
-declared status) and proposes missing catalog entries as
+declared status) and proposes missing **model variants** as
 `category_proposals` — each with a `parent` family name taken from the
-existing catalog (e.g. `"Gemini 4 Neon"` with parent `"Gemini"`). It never
-invents characteristics, compatibility claims or test results, and its
-output never rewrites the source text. A declared status must come with a
+existing catalog (e.g. `"Gemini 4 Neon"` with parent `"Gemini"`). Roles,
+personas, prompt instructions, quotes, source labels and arbitrary post lines
+are explicitly forbidden as proposal names; unknown affiliation produces an
+empty proposal array, never a new root family. The model never invents
+characteristics, compatibility claims or test results, and its output never
+rewrites the source text. A declared status must come with a
 `status_evidence` quote that Rust verifies against the post text (case-
 insensitive, whitespace-collapsed) before the status is applied — so
 cross-language semantic mapping keeps working (the quote is in the post's
@@ -214,16 +218,20 @@ time (all rules below are covered by integration tests):
   alias across EN/RU/UK, recreated localized only if an instance deleted
   it). Arbitrary source text never mints new statuses — no invented
   verification results.
-- **Categories**: every mentioned category/model name is resolved against
-  the existing catalog (case-insensitive). A missing entry is **created**:
-  under the AI-proposed parent family, else under the longest existing
-  category whose name is a word-boundary prefix of the mention
-  ("Gemini 4 Neon" → child of "Gemini"; "ChatGPT4" stays at the root — no
-  boundary), else at the root. When nothing was mentioned or resolved, the
-  source's **fallback category** applies, else the **"Other"** category
-  (found by alias, created localized when absent). Creation is bounded
-  (10 new categories per group) and commits atomically with the draft — a
-  rolled-back group leaves no orphan categories.
+- **Categories**: an exact existing category is reused case-insensitively.
+  A canonical allowlisted root family may be created/recreated; a missing
+  variant is created **only** as a conservative numeric/edition variant of a
+  recognized AI-model root family that already exists in the catalog
+  ("Gemini 4 Neon" and "ChatGPT4" → children of their existing families;
+  leading list/Markdown/emoji decorations are stripped first, and versions
+  remain siblings under the root). AI parent hints may select an existing
+  recognized root but never create one. Arbitrary root families,
+  prompt/persona lines and arbitrary parent categories are never created.
+  A rejected or unknown mention creates nothing and the material uses
+  **"Other"**; the source fallback applies
+  only when no category/model was mentioned at all. Allowed creation is
+  bounded (10 new categories per group) and commits atomically with the
+  draft — a rolled-back group leaves no orphan categories.
 - **Empty messages** (no text and no attachments) are the only
   content-based skip, recorded as `empty_content`. Protected `noforwards`
   content is still never redistributed (`protected_content`).
@@ -447,6 +455,60 @@ bytes, AI price assumptions, auto-publish toggle. Secrets stay in the
 environment, never in the database. The Pterodactyl egg exposes the three
 variables as optional.
 
+## One-time category cleanup
+
+`scripts/cleanup_import_categories.py` removes categories that were already
+created erroneously by older importer versions. It is a **standalone Python
+3.10+ standard-library script**: the installed bot does not need to be
+updated, reinstalled or given a new subcommand. Run it on a machine with
+access to the database file, and **stop the bot before `--apply`**.
+
+```bash
+# Read-only inventory; no category is selected automatically.
+python scripts/cleanup_import_categories.py --db /data/rustdepot.db --list
+
+# Dry-run (the default): review exact ids, links, children and fallbacks.
+python scripts/cleanup_import_categories.py --db /data/rustdepot.db \
+  --category-id 41 --category-id 42
+
+# Apply only the reviewed explicit ids; creates a timestamped backup first.
+python scripts/cleanup_import_categories.py --db /data/rustdepot.db \
+  --category-id 41 --category-id 42 --apply
+```
+
+For the supplied Pterodactyl egg, the default database path is
+`/home/container/data/rustdepot.db` unless `DATA_DIR` is overridden. A running
+container console can be used for `--list` and dry-run only when Python 3.10+
+is available. Stop the bot before `--apply`; because stopping the server normally
+stops its container, run the write operation from a Wings/SSH host shell against
+the host data directory reported by `docker inspect`, not from the stopped
+panel console. Without host access, use a downloaded copy for review only and
+arrange host access for the apply step.
+
+Safety rules:
+
+- Only explicit `--category-id` values are deleted; heuristics never select a
+  category. Seeded model families and "Other" are protected. Use `--other-id`
+  if several root "Other" aliases exist.
+- The destination must be an existing root "Other"/"Другие" category. If it is
+  absent, the command aborts instead of leaving materials uncategorized.
+- Material links and `import_sources.fallback_category_id` move to "Other".
+  Existing destination links win; otherwise a per-link status override is
+  preserved only when all non-NULL source overrides agree — conflicting
+  verification results become NULL rather than picking a silent winner.
+- Materials, media files, tags, download events, audit rows and all importer
+  tables (`import_items`, `import_item_files`, `import_runs`, AI usage) are
+  never deleted. Their row counts and unrelated links are verified before
+  COMMIT; any mismatch rolls back. `search_index` is rebuilt only for
+  affected materials.
+- Selected parents require `--reparent-children`; their children move under
+  "Other" and are never deleted implicitly. A consistent backup is created
+  before writing (use `--backup PATH` to choose its location).
+
+The script's tests build the real migration schema and cover dry-run,
+protected categories, missing destination, link deduplication, status
+conflicts, child reparenting, exact file/history preservation and rollback.
+
 ## Limitations
 
 - Telegram `file_id` values are bot-scoped: moving the database to another
@@ -483,10 +545,14 @@ variables as optional.
   can exceed it). The full original always remains in the source chat and,
   when no TXT/MD attachment exists, in the attached `.txt` file and the
   local reserve copy.
-- Auto-created categories are bounded at 10 per imported group; beyond the
-  cap, unresolved mentions fall back to the source's fallback category or
-  "Other". The AI catalog snapshot sent to the provider lists at most 100
-  categories (names truncated to 60 chars).
+- Allowed model-variant creation is bounded at 10 per imported group; beyond
+  the cap, unresolved mentions use "Other" (the source fallback is used only
+  when no mention was made). Unrecognized root families are not auto-created;
+  canonical allowlisted roots may be recreated. Families outside
+  `MODEL_FAMILY_ALIASES` need an allowlist update before their variants can be
+  auto-created; manually created exact categories are still reused.
+  The AI catalog snapshot sent to the provider lists at most 100 categories
+  (names truncated to 60 chars).
 - A draft card whose description approaches the 4000-character catalog limit
   can exceed Telegram's 4096 UTF-16 message limit when opened (title, status
   and footer lines add to it) — a pre-existing catalog-wide constraint that
@@ -505,9 +571,12 @@ stops, panic isolation, owner-only authorization, the admin retry flow,
 secret redaction, TXT/MD original preservation, protected-content skips,
 album-integrity guards (member retry, partial reset, late members),
 atomic AI budget reservation, full FloodWait waits, concurrent session
-flushes, populated-database migrations, egg schema conformance, and the
-full existing suite with `--no-default-features`. All five CI feature
-combinations compile and test clean; `cargo deny` passes.
+flushes, populated-database migrations, egg schema conformance, prompt-text
+category-creation regressions in both Template and AI modes, recognized-model
+hierarchy preservation, and the full existing suite with
+`--no-default-features`. The standalone cleanup script has separate Python
+tests against the real migration schema. All five CI feature combinations
+compile and test clean; `cargo deny` passes.
 
 **Manual checks still required** (not claimed as done):
 

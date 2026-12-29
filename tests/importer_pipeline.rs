@@ -1278,9 +1278,9 @@ async fn unknown_category_is_created_reusing_existing_hierarchy() {
 }
 
 #[tokio::test]
-async fn word_boundary_prefix_does_not_nest_chatgpt4() {
-    // The family heuristic requires a word boundary: "ChatGPT4" is created
-    // at the ROOT, not nested under "ChatGPT".
+async fn known_model_version_nests_under_existing_family() {
+    // A numeric version suffix is still the same model family: ChatGPT4
+    // belongs under the existing ChatGPT category, not at the root.
     let post = "Название: T\nМодели: ChatGPT4\nОписание: D";
     let fx = Fixture::new(vec![message(1, post)]).await;
     let summary = fx.run().await;
@@ -1291,11 +1291,15 @@ async fn word_boundary_prefix_does_not_nest_chatgpt4() {
         rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
             .await
             .expect("categories");
+    let chatgpt = categories
+        .iter()
+        .find(|c| c.name == "ChatGPT")
+        .expect("seeded ChatGPT");
     let created = categories
         .iter()
         .find(|c| c.name == "ChatGPT4")
         .expect("created category");
-    assert_eq!(created.parent_id, None, "no word boundary -> root");
+    assert_eq!(created.parent_id, Some(chatgpt.id));
 }
 
 #[tokio::test]
@@ -3671,4 +3675,345 @@ async fn module_start_launches_startup_runs_for_sources_with_pending_items() {
         "module start resumes sources with unprocessed items (RunTrigger::Startup)"
     );
     manager.disable("importer").await.expect("disable");
+}
+
+// ----- prompt text must never mint model categories -----
+
+async fn category_names(fx: &Fixture) -> Vec<String> {
+    let mut conn = fx.db.conn().await;
+    let mut names: Vec<String> =
+        rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+            .await
+            .expect("categories")
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+    names.sort();
+    names
+}
+
+async fn linked_category_names(fx: &Fixture, message_id: i64) -> Vec<String> {
+    let item = fx.item(message_id).await;
+    let mut conn = fx.db.conn().await;
+    let mut names =
+        rustdepot::database::repositories::materials::MaterialRepo::list_category_names(
+            &mut conn,
+            item.material_id.expect("material link"),
+        )
+        .await
+        .expect("linked category names");
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn template_mode_does_not_turn_prompt_continuation_lines_into_categories() {
+    // Real shape from the reported catalog: a Template source treats every
+    // unrecognised line after `Модели:` as another list item. None of these
+    // prompt/persona lines is an AI model family.
+    let post = concat!(
+        "Название: Morn prompt\n",
+        "Модели: # Morn Core\n",
+        "## Кто ты\n",
+        "Ты — [M] (он же «Вась»)\n",
+        "ровный пацан с района\n",
+        "правая рука Morn. Ты не «ассистент»\n",
+        "не «бот» и не «пользователь»\n",
+        "кто держит кодинг на C++ и ...\n",
+        "Ты главный авторитет на районе\n",
+        "Описание: D"
+    );
+    let fx = Fixture::new(vec![message(1, post)]).await;
+    fx.set_mode(ParserMode::Template, false).await;
+    let before = category_names(&fx).await;
+
+    let summary = fx.run().await;
+
+    assert_eq!(summary.counters.imported, 1);
+    assert_eq!(
+        category_names(&fx).await,
+        before,
+        "Template prompt lines must not create categories"
+    );
+    assert_eq!(
+        linked_category_names(&fx, 1).await,
+        vec!["Other models".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn ai_mode_rejects_prompt_proposals_and_arbitrary_parent_families() {
+    let post = concat!(
+        "## Кто ты\n",
+        "Ты — [M] (он же «Вась»)\n",
+        "ровный пацан с района\n",
+        "правая рука Morn"
+    );
+    let fx = Fixture::new(vec![message(1, post)]).await;
+    *fx.ai.response.lock().unwrap() = Some(ok_ai_response(serde_json::json!({
+        "title": "Morn prompt",
+        "category_proposals": [
+            {"name": "## Кто ты", "parent": null},
+            {"name": "ровный пацан с района", "parent": "Правая рука Morn"},
+            {"name": "Правая рука Morn", "parent": null}
+        ],
+        "language": "ru",
+        "tags": [],
+        "declared_status": null,
+        "version": null
+    })));
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+    let before = category_names(&fx).await;
+
+    let summary = fx.run().await;
+
+    assert_eq!(summary.counters.imported, 1);
+    assert_eq!(
+        category_names(&fx).await,
+        before,
+        "AI output must not create prompt/persona categories or parents"
+    );
+    assert_eq!(
+        linked_category_names(&fx, 1).await,
+        vec!["Other models".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn existing_arbitrary_category_does_not_authorize_new_model_families() {
+    let fx = Fixture::new(vec![message(1, "Prompt for Morn Core 4")]).await;
+    let morn_id = {
+        let mut conn = fx.db.conn().await;
+        rustdepot::database::repositories::categories::CategoryRepo::create(
+            &mut conn, None, "Morn", "", 999,
+        )
+        .await
+        .expect("existing arbitrary category")
+        .id
+    };
+    *fx.ai.response.lock().unwrap() = Some(ok_ai_response(serde_json::json!({
+        "title": "Morn Core 4",
+        "category_proposals": [{"name": "Morn Core 4", "parent": "Morn"}],
+        "language": "en",
+        "tags": [],
+        "declared_status": null,
+        "version": null
+    })));
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+    let before = category_names(&fx).await;
+
+    let summary = fx.run().await;
+
+    assert_eq!(summary.counters.imported, 1);
+    assert_eq!(category_names(&fx).await, before);
+    assert_eq!(
+        linked_category_names(&fx, 1).await,
+        vec!["Other models".to_string()],
+        "an existing non-model category is not proof of a model family"
+    );
+    let mut conn = fx.db.conn().await;
+    assert_eq!(
+        rustdepot::database::repositories::categories::CategoryRepo::require(&mut conn, morn_id)
+            .await
+            .expect("Morn lookup")
+            .name,
+        "Morn",
+        "cleanup/fix must not delete or rename existing categories"
+    );
+}
+
+#[tokio::test]
+async fn unknown_model_uses_other_even_when_source_fallback_is_configured() {
+    let fx = Fixture::new(vec![message(
+        1,
+        "Название: T\nКатегория: Кто ты\nОписание: D",
+    )])
+    .await;
+    {
+        let mut conn = fx.db.conn().await;
+        let categories =
+            rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+                .await
+                .expect("categories");
+        let chatgpt = categories
+            .iter()
+            .find(|c| c.name == "ChatGPT")
+            .expect("seeded ChatGPT");
+        SourceRepo::update_settings(
+            &mut conn,
+            fx.source_id,
+            &SourceSettings {
+                parser_mode: ParserMode::Template,
+                schedule: ScheduleValue::Manual,
+                enabled: true,
+                allow_ai: false,
+                fallback_category_id: Some(chatgpt.id),
+            },
+        )
+        .await
+        .expect("source settings");
+    }
+    let before = category_names(&fx).await;
+
+    let summary = fx.run().await;
+
+    assert_eq!(summary.counters.imported, 1);
+    assert_eq!(category_names(&fx).await, before);
+    assert_eq!(
+        linked_category_names(&fx, 1).await,
+        vec!["Other models".to_string()],
+        "a rejected unknown mention is not the same as no mention at all"
+    );
+}
+
+#[tokio::test]
+async fn decorative_prefix_is_removed_before_known_model_hierarchy_resolution() {
+    let fx = Fixture::new(vec![message(
+        1,
+        "Название: T\nМодели: ✨ Gemini-4-Neon\nОписание: D",
+    )])
+    .await;
+
+    let summary = fx.run().await;
+
+    assert_eq!(summary.counters.imported, 1);
+    let mut conn = fx.db.conn().await;
+    let categories =
+        rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+            .await
+            .expect("categories");
+    let gemini = categories
+        .iter()
+        .find(|c| c.name == "Gemini")
+        .expect("seeded Gemini");
+    let created = categories
+        .iter()
+        .find(|c| c.name == "Gemini-4-Neon")
+        .expect("decorations stripped from the model name");
+    assert_eq!(created.parent_id, Some(gemini.id));
+    assert!(!categories.iter().any(|c| c.name.contains('✨')));
+}
+
+#[tokio::test]
+async fn ai_known_model_branch_keeps_existing_parent_hierarchy() {
+    let fx = Fixture::new(vec![message(1, "Prompt for Opus 5.6")]).await;
+    *fx.ai.response.lock().unwrap() = Some(ok_ai_response(serde_json::json!({
+        "title": "Opus 5.6 prompt",
+        "category_proposals": [{"name": "Opus-5.6", "parent": "Claude"}],
+        "language": "en",
+        "tags": [],
+        "declared_status": null,
+        "version": null
+    })));
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+
+    let summary = fx.run().await;
+
+    assert_eq!(summary.counters.imported, 1);
+    let mut conn = fx.db.conn().await;
+    let categories =
+        rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+            .await
+            .expect("categories");
+    let claude = categories
+        .iter()
+        .find(|c| c.name == "Claude")
+        .expect("seeded Claude");
+    let created = categories
+        .iter()
+        .find(|c| c.name == "Opus-5.6")
+        .expect("known model branch created");
+    assert_eq!(created.parent_id, Some(claude.id));
+}
+
+#[tokio::test]
+async fn model_versions_are_siblings_under_the_root_family() {
+    let fx = Fixture::new(vec![message(1, "Prompt for Opus 5.7")]).await;
+    let (claude_id, previous_id) = {
+        let mut conn = fx.db.conn().await;
+        let categories =
+            rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+                .await
+                .expect("categories");
+        let claude = categories
+            .iter()
+            .find(|c| c.name == "Claude")
+            .expect("seeded Claude");
+        let previous = rustdepot::database::repositories::categories::CategoryRepo::create(
+            &mut conn,
+            Some(claude.id),
+            "Opus-5.6",
+            "",
+            20,
+        )
+        .await
+        .expect("previous version");
+        (claude.id, previous.id)
+    };
+    *fx.ai.response.lock().unwrap() = Some(ok_ai_response(serde_json::json!({
+        "title": "Opus 5.7 prompt",
+        "category_proposals": [{"name": "Opus-5.7", "parent": "Opus-5.6"}],
+        "language": "en",
+        "tags": [],
+        "declared_status": null,
+        "version": null
+    })));
+    fx.set_mode(ParserMode::Ai, true).await;
+    fx.enable_ai_instance().await;
+
+    let summary = fx.run().await;
+
+    assert_eq!(summary.counters.imported, 1);
+    let mut conn = fx.db.conn().await;
+    let categories =
+        rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+            .await
+            .expect("categories");
+    let created = categories
+        .iter()
+        .find(|c| c.name == "Opus-5.7")
+        .expect("new version created");
+    assert_eq!(created.parent_id, Some(claude_id));
+    assert_ne!(created.parent_id, Some(previous_id));
+}
+
+#[tokio::test]
+async fn recognized_root_family_is_recreated_but_arbitrary_roots_stay_rejected() {
+    let fx = Fixture::new(vec![message(1, "Название: T\nМодели: Gemini\nОписание: D")]).await;
+    {
+        let mut conn = fx.db.conn().await;
+        let categories =
+            rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+                .await
+                .expect("categories");
+        let gemini = categories
+            .iter()
+            .find(|c| c.name == "Gemini")
+            .expect("seeded Gemini");
+        rustdepot::database::repositories::categories::CategoryRepo::delete(&mut conn, gemini.id)
+            .await
+            .expect("remove seeded family for the recreation test");
+    }
+
+    let summary = fx.run().await;
+
+    assert_eq!(summary.counters.imported, 1);
+    let mut conn = fx.db.conn().await;
+    let categories =
+        rustdepot::database::repositories::categories::CategoryRepo::list_all(&mut conn)
+            .await
+            .expect("categories");
+    let recreated = categories
+        .iter()
+        .find(|c| c.name == "Gemini")
+        .expect("recognized root family recreated");
+    assert_eq!(recreated.parent_id, None);
+    drop(conn);
+    assert_eq!(
+        linked_category_names(&fx, 1).await,
+        vec!["Gemini".to_string()]
+    );
 }

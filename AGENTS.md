@@ -81,8 +81,10 @@ src/
                           atomic per-group commits; cataloging defaults
                           (neutral title, empty
                           description, "Not tested" status, "Other" category,
-                          missing-category creation reusing the hierarchy) —
-                          missing metadata never skips a material; AI output
+                          allowlisted root families and recognized model
+                          variants under existing roots; unknown/prompt-text
+                          mentions never create categories) — missing metadata
+                          never skips a material; AI output
                           never rewrites source text (drafts keep it verbatim);
                           clean imports auto-publish (importer.auto_publish,
                           default on) while rejected-attachment materials,
@@ -147,6 +149,9 @@ migrations/               SQLx migrations (0001_init.sql, ... 0007_material_cont
 tests/                    integration tests (temp DBs, mock Telegram API;
                           importer_pipeline.rs, importer_ui.rs feature-gated)
 docs/                     architecture.md, importer.md, modules.md, guides
+scripts/                  release-notes.py; cleanup_import_categories.py
+                          (standalone explicit-ID category cleanup, dry-run
+                          default) + their Python unittest suites
 deploy/pterodactyl/       egg.json + deployment docs
 .github/workflows/        ci.yml (incl. feature matrix), release.yml
 ```
