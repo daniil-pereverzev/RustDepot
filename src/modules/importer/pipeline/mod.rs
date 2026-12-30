@@ -80,6 +80,9 @@ pub const FETCH_BATCH: usize = 50;
 pub const MAX_FLOOD_SLEEP: Duration = Duration::from_secs(60);
 /// Maximum FloodWait retries per single source call.
 pub const MAX_FLOOD_RETRIES: u32 = 5;
+/// Maximum network-error retries per single source call (exponential
+/// backoff, see `pipeline::util::RetryBounds`).
+pub const MAX_NETWORK_RETRIES: u32 = 3;
 
 mod group;
 mod parse;

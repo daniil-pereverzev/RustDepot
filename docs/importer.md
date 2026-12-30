@@ -368,7 +368,14 @@ time (all rules below are covered by integration tests):
 - FloodWait is honored in full: the requested wait elapses in cancel-aware
   slices before the retry (an early retry inside the flood window is never
   attempted); access loss and session revocation fail the run with a
-  recorded reason. Topic existence is verified at run start
+  recorded reason. Grammers' built-in `AutoSleep` retry policy is disabled
+  (`NoRetries`) so the library never retries invisibly inside a call; instead
+  every retry goes through the pipeline's bounded, cancel-aware policy, and a
+  shared flood gate on the MTProto client holds back ALL concurrent calls
+  (parallel runs, admin UI) until the penalty window elapses — no
+  synchronized retry avalanche. Transient network errors are retried with a
+  bounded exponential backoff (2s, 4s, 8s, capped) instead of failing the run
+  instantly. Topic existence is verified at run start
   (`GetForumTopicsById`), so a deleted topic fails loudly instead of
   importing nothing forever.
 - **Temporary AI unavailability is not a content verdict**: missing owner

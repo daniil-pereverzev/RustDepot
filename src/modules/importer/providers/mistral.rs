@@ -104,8 +104,15 @@ impl MistralProvider {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok())
                 .map(Duration::from_secs);
+            // Strict compliance: sleep the FULL requested wait, or fail the
+            // request when it exceeds the cap — never retry earlier than the
+            // server asked (retrying inside the window is what extends
+            // rate-limit penalties).
+            if retry_after.is_some_and(|wait| wait > MAX_RETRY_AFTER) {
+                return Ok(AttemptOutcome::Fatal(AiError::RateLimited));
+            }
             return Ok(AttemptOutcome::Retry {
-                wait: retry_after.map(|d| d.min(MAX_RETRY_AFTER)),
+                wait: retry_after,
                 last_error: AiError::RateLimited,
             });
         }
@@ -208,8 +215,10 @@ impl AiProvider for MistralProvider {
                     return Err(last_error);
                 }
                 // Explicit Retry-After when given, else exponential backoff.
+                // The explicit wait was already validated against the cap in
+                // `attempt`; only our own backoff is capped here.
                 let backoff = BACKOFF_BASE.saturating_mul(2u32.saturating_pow(attempt - 1));
-                let wait = retry_wait.unwrap_or(backoff).min(MAX_RETRY_AFTER);
+                let wait = retry_wait.unwrap_or_else(|| backoff.min(MAX_RETRY_AFTER));
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(AiError::Cancelled),
                     _ = tokio::time::sleep(wait) => {}
@@ -371,6 +380,29 @@ mod tests {
             server.received_requests().await.unwrap().len(),
             3,
             "1 initial + 2 retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlong_retry_after_fails_without_retrying_early() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(429).insert_header("retry-after", "120"))
+            .mount(&server)
+            .await;
+        let provider =
+            MistralProvider::with_base_url("key".to_string(), &format!("{}/v1", server.uri()));
+        let cancel = CancellationToken::new();
+        let err = provider
+            .complete(&request(), &cancel)
+            .await
+            .expect_err("must fail");
+        assert!(matches!(err, AiError::RateLimited));
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "a wait above the cap fails instead of retrying earlier than asked"
         );
     }
 

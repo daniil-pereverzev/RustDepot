@@ -15,6 +15,7 @@ use telers::methods::{SendDocument, SendPhoto};
 use telers::types::InputFile;
 use tokio_util::sync::CancellationToken;
 
+use crate::bot::send::send_bounded;
 use crate::error::AppError;
 use crate::modules::importer::attachments::{AttachmentUploader, UploadFuture, UploadedFile};
 use crate::modules::importer::sources::SourceAttachment;
@@ -47,16 +48,25 @@ impl AttachmentUploader for TelersUploader {
                 .clone()
                 .unwrap_or_else(|| format!("file.{}", extension_of(meta)));
             let input = InputFile::buffered_with_name(bytes.to_vec(), file_name);
+            // Uploads go through the shared bounded policy: a 429 waits the
+            // FULL retry_after (cancel drops the wait) instead of failing the
+            // whole group, and transient network errors back off briefly.
             let message = if meta.kind == "photo" {
-                self.bot
-                    .send(SendPhoto::new(input).chat_id(chat_id))
-                    .await
-                    .map_err(|err| AppError::Telegram(err.to_string()))?
+                let method = SendPhoto::new(input).chat_id(chat_id);
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(AppError::conflict("upload cancelled")),
+                    res = send_bounded(self.bot.as_ref(), method) => {
+                        res.map_err(|err| AppError::Telegram(err.to_string()))?
+                    }
+                }
             } else {
-                self.bot
-                    .send(SendDocument::new(input).chat_id(chat_id))
-                    .await
-                    .map_err(|err| AppError::Telegram(err.to_string()))?
+                let method = SendDocument::new(input).chat_id(chat_id);
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(AppError::conflict("upload cancelled")),
+                    res = send_bounded(self.bot.as_ref(), method) => {
+                        res.map_err(|err| AppError::Telegram(err.to_string()))?
+                    }
+                }
             };
             if cancel.is_cancelled() {
                 return Err(AppError::conflict("upload cancelled"));

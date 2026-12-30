@@ -6,9 +6,14 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{MAX_FLOOD_RETRIES, MAX_FLOOD_SLEEP};
+use super::{MAX_FLOOD_RETRIES, MAX_FLOOD_SLEEP, MAX_NETWORK_RETRIES};
 use crate::modules::importer::attachments::sha256_hex;
 use crate::modules::importer::sources::{SourceError, SourceMessage};
+
+/// First backoff delay after a source network error.
+const NETWORK_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Network backoff ceiling of one retry chain.
+const NETWORK_BACKOFF_CAP: Duration = Duration::from_secs(30);
 
 pub(crate) fn group_content_hash(group: &[SourceMessage], primary_pos: usize) -> String {
     let mut input = String::new();
@@ -116,13 +121,47 @@ pub(crate) fn push_extracted_text(
     texts.push(text[..end].to_string());
 }
 
+/// Retry bounds of one source call (production defaults via `Default`;
+/// tests inject millisecond scales).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryBounds {
+    /// Maximum FloodWait retries per single source call.
+    pub max_flood_retries: u32,
+    /// Maximum network-error retries per single source call.
+    pub max_network_retries: u32,
+    /// Longest single sleep slice (cancellation granularity).
+    pub max_slice: Duration,
+    /// First network backoff delay; doubles with each retry.
+    pub network_backoff_base: Duration,
+    /// Network backoff ceiling.
+    pub network_backoff_cap: Duration,
+}
+
+impl Default for RetryBounds {
+    fn default() -> Self {
+        Self {
+            max_flood_retries: MAX_FLOOD_RETRIES,
+            max_network_retries: MAX_NETWORK_RETRIES,
+            max_slice: MAX_FLOOD_SLEEP,
+            network_backoff_base: NETWORK_BACKOFF_BASE,
+            network_backoff_cap: NETWORK_BACKOFF_CAP,
+        }
+    }
+}
+
 /// Run one source call, honouring FloodWait with bounded, cancel-aware
-/// backoff. Other errors return immediately.
+/// backoff and retrying transient network errors with exponential backoff.
+/// Other errors return immediately.
 ///
 /// FloodWait means "retry after N seconds": the FULL requested wait is
 /// slept in cancel-aware slices of at most `max_slice` each, and only then
 /// is the call retried — retrying early is what Telegram penalizes with
-/// ever-longer waits. Repeated FloodWaits are bounded by `max_retries`.
+/// ever-longer waits. Repeated FloodWaits are bounded by `max_flood_retries`.
+/// Network errors (transport failures, non-flood RPC errors) get an
+/// exponential backoff bounded by `max_network_retries`, so a transient
+/// blip is absorbed inside the run while a persistent outage backs off
+/// instead of failing (and re-firing) instantly. Both counters are
+/// independent, so the total attempt count is always bounded.
 pub(crate) async fn flood_retry<T, F, Fut>(
     cancel: &CancellationToken,
     mut call: F,
@@ -131,34 +170,57 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::result::Result<T, SourceError>>,
 {
-    flood_retry_with(cancel, &mut call, MAX_FLOOD_SLEEP, MAX_FLOOD_RETRIES).await
+    retry_with_bounds(cancel, &mut call, RetryBounds::default()).await
 }
 
 /// [`flood_retry`] with injectable bounds (tests use millisecond scales).
-pub(crate) async fn flood_retry_with<T, F, Fut>(
+pub(crate) async fn retry_with_bounds<T, F, Fut>(
     cancel: &CancellationToken,
     call: &mut F,
-    max_slice: Duration,
-    max_retries: u32,
+    bounds: RetryBounds,
 ) -> std::result::Result<T, SourceError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::result::Result<T, SourceError>>,
 {
-    let mut retries = 0u32;
+    let mut flood_retries = 0u32;
+    let mut network_retries = 0u32;
     loop {
         match call().await {
-            Err(SourceError::FloodWait(seconds)) if retries < max_retries => {
-                retries += 1;
+            Err(SourceError::FloodWait(seconds)) if flood_retries < bounds.max_flood_retries => {
+                flood_retries += 1;
+                tracing::warn!(
+                    seconds,
+                    attempt = flood_retries,
+                    "source flood wait; sleeping the full window before retrying"
+                );
                 // Sleep the FULL requested wait in cancel-aware slices.
                 let mut remaining = Duration::from_secs(seconds.max(1));
                 while remaining > Duration::ZERO {
-                    let slice = remaining.min(max_slice);
+                    let slice = remaining.min(bounds.max_slice);
                     tokio::select! {
                         () = tokio::time::sleep(slice) => {}
                         () = cancel.cancelled() => return Err(SourceError::Cancelled),
                     }
                     remaining = remaining.saturating_sub(slice);
+                }
+            }
+            Err(SourceError::Network(message)) if network_retries < bounds.max_network_retries => {
+                network_retries += 1;
+                let exp = network_retries.saturating_sub(1).min(20);
+                let delay = bounds
+                    .network_backoff_base
+                    .saturating_mul(2u32.saturating_pow(exp))
+                    .min(bounds.network_backoff_cap);
+                tracing::warn!(
+                    %message,
+                    ?delay,
+                    attempt = network_retries,
+                    "source network error; backing off before retrying"
+                );
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = cancel.cancelled() => return Err(SourceError::Cancelled),
                 }
             }
             other => return other,
@@ -312,14 +374,12 @@ mod tests {
                 }
             }
         };
+        let bounds = RetryBounds {
+            max_slice: Duration::from_millis(50),
+            ..RetryBounds::default()
+        };
         let start = std::time::Instant::now();
-        let result = flood_retry_with(
-            &cancel,
-            &mut call,
-            Duration::from_millis(50),
-            MAX_FLOOD_RETRIES,
-        )
-        .await;
+        let result = retry_with_bounds(&cancel, &mut call, bounds).await;
         assert!(matches!(result, Ok(42)));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(
@@ -338,19 +398,104 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             cancel2.cancel();
         });
+        let bounds = RetryBounds {
+            max_slice: Duration::from_millis(50),
+            ..RetryBounds::default()
+        };
         let start = std::time::Instant::now();
-        let result = flood_retry_with(
-            &cancel,
-            &mut call,
-            Duration::from_millis(50),
-            MAX_FLOOD_RETRIES,
-        )
-        .await;
+        let result = retry_with_bounds(&cancel, &mut call, bounds).await;
         assert!(matches!(result, Err(SourceError::Cancelled)));
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "cancel interrupts the flood sleep, elapsed {:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn network_errors_retry_with_exponential_backoff() {
+        let cancel = CancellationToken::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut call = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                if calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                    Err(SourceError::Network("connection reset".to_string()))
+                } else {
+                    Ok(7)
+                }
+            }
+        };
+        let bounds = RetryBounds {
+            network_backoff_base: Duration::from_millis(10),
+            network_backoff_cap: Duration::from_millis(100),
+            ..RetryBounds::default()
+        };
+        let start = std::time::Instant::now();
+        let result = retry_with_bounds(&cancel, &mut call, bounds).await;
+        assert!(matches!(result, Ok(7)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // Two retries: 10ms + 20ms of backoff.
+        assert!(
+            start.elapsed() >= Duration::from_millis(30),
+            "backoff elapsed before retries, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_network_errors_are_bounded() {
+        let cancel = CancellationToken::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut call = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err::<(), _>(SourceError::Network("down".to_string())) }
+        };
+        let bounds = RetryBounds {
+            max_network_retries: 2,
+            network_backoff_base: Duration::from_millis(1),
+            network_backoff_cap: Duration::from_millis(5),
+            ..RetryBounds::default()
+        };
+        let result = retry_with_bounds(&cancel, &mut call, bounds).await;
+        assert!(matches!(result, Err(SourceError::Network(_))));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "1 initial + 2 bounded retries, never an avalanche"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_backoff_sleep_is_cancellation_aware() {
+        let cancel = CancellationToken::new();
+        let mut call = || async { Err::<(), _>(SourceError::Network("down".to_string())) };
+        let cancel2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel2.cancel();
+        });
+        let bounds = RetryBounds {
+            network_backoff_base: Duration::from_secs(30),
+            network_backoff_cap: Duration::from_secs(30),
+            ..RetryBounds::default()
+        };
+        let start = std::time::Instant::now();
+        let result = retry_with_bounds(&cancel, &mut call, bounds).await;
+        assert!(matches!(result, Err(SourceError::Cancelled)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn non_retryable_errors_return_immediately() {
+        let cancel = CancellationToken::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut call = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err::<(), _>(SourceError::AccessDenied) }
+        };
+        let result = retry_with_bounds(&cancel, &mut call, RetryBounds::default()).await;
+        assert!(matches!(result, Err(SourceError::AccessDenied)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

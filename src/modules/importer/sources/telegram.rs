@@ -15,8 +15,10 @@
 //! [`Peer::Community`].
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use grammers_client::peer::Peer;
+use grammers_client::sender::{ConnectionParams, NoRetries};
 use grammers_client::session::Session;
 use grammers_client::session::types::{PeerId, PeerRef};
 use grammers_client::{Client, InvocationError, SenderPool, tl};
@@ -44,12 +46,67 @@ const MAX_DIALOGS_LISTED: usize = 500;
 /// pipeline calls again from `max_scanned_id` until `has_more` is false.
 const RAW_SCAN_MULTIPLIER: usize = 10;
 const RAW_SCAN_MIN: usize = 100;
+/// Longest single sleep slice of the shared flood gate, so multi-minute
+/// penalties stay cancellation-aware.
+const MAX_FLOOD_GATE_SLICE: Duration = Duration::from_secs(60);
+
+/// Shared flood-penalty gate of one MTProto client.
+///
+/// Telegram's FLOOD_WAIT is per account, not per call: when any call through
+/// this client is told to wait N seconds, EVERY call must wait out that
+/// window before issuing its next RPC. Without a shared gate, concurrent
+/// import runs (and admin UI calls) sleep independently and re-hit Telegram
+/// simultaneously when their own timers expire — the synchronized retry
+/// avalanche that makes Telegram extend the penalty. The pipeline's
+/// `flood_retry` sleeps the full wait for the call that saw the error; this
+/// gate additionally holds back every other call through the same client.
+#[derive(Default)]
+struct FloodGate {
+    until: Mutex<Option<Instant>>,
+}
+
+impl FloodGate {
+    /// Record a penalty, keeping the latest (longest) window.
+    fn observe(&self, seconds: u64) {
+        let until = Instant::now() + Duration::from_secs(seconds.max(1));
+        let mut gate = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.is_none_or(|current| until > current) {
+            *gate = Some(until);
+        }
+    }
+
+    /// Remaining penalty time, when a window is still active.
+    fn remaining(&self) -> Option<Duration> {
+        let gate = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        gate.and_then(|until| until.checked_duration_since(Instant::now()))
+    }
+
+    /// Wait out the active penalty before the next RPC. Cancel-aware: a
+    /// stopped run or UI action never sleeps out a penalty window.
+    async fn wait(&self, cancel: &CancellationToken) -> Result<(), SourceError> {
+        loop {
+            let Some(remaining) = self.remaining() else {
+                return Ok(());
+            };
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let slice = remaining.min(MAX_FLOOD_GATE_SLICE);
+            tokio::select! {
+                () = tokio::time::sleep(slice) => {}
+                () = cancel.cancelled() => return Err(SourceError::Cancelled),
+            }
+        }
+    }
+}
 
 /// The Telegram MTProto source bound to one user session.
 pub struct TelegramSource {
     client: Client,
     session: Arc<FileSession>,
     runner: Mutex<Option<JoinHandle<()>>>,
+    /// Shared flood-penalty gate (see [`FloodGate`]).
+    flood_gate: FloodGate,
 }
 
 impl TelegramSource {
@@ -69,7 +126,18 @@ impl TelegramSource {
         let (session, existed) = FileSession::open(path)
             .await
             .map_err(|e| SourceError::Network(e.to_string()))?;
-        let pool = SenderPool::new(session.clone(), api_id);
+        // Grammers' default retry policy (AutoSleep) retries FLOOD_WAITs up
+        // to 60s and I/O errors once after 1s INSIDE the library: invisible
+        // to the pipeline's cancel-aware flood_retry, uncoordinated across
+        // concurrent runs, and not interruptible by the run's cancellation
+        // token. Disable it so every retry happens through the pipeline's
+        // bounded, cancel-aware policy plus the shared flood gate below —
+        // one retry system, not two stacked ones.
+        let params = ConnectionParams {
+            retry_policy: Box::new(NoRetries),
+            ..Default::default()
+        };
+        let pool = SenderPool::with_configuration(session.clone(), api_id, params);
         let SenderPool { runner, handle, .. } = pool;
         let client = Client::new(handle);
         let runner_handle = tokio::spawn(runner.run());
@@ -80,6 +148,7 @@ impl TelegramSource {
                 client,
                 session,
                 runner: Mutex::new(Some(runner_handle)),
+                flood_gate: FloodGate::default(),
             }),
             Ok(false) => {
                 runner_handle.abort();
@@ -108,6 +177,17 @@ impl TelegramSource {
             .await
             .map_err(|e| SourceError::Network(e.to_string()))?
             .ok_or(SourceError::AccessDenied)
+    }
+
+    /// Map an invocation error, recording any flood penalty in the shared
+    /// gate so every concurrent call through this client respects the same
+    /// window before its next RPC.
+    fn map_err(&self, err: InvocationError) -> SourceError {
+        let mapped = map_invocation_error(err);
+        if let SourceError::FloodWait(seconds) = &mapped {
+            self.flood_gate.observe(*seconds);
+        }
+        mapped
     }
 }
 
@@ -282,12 +362,13 @@ impl ImportSource for TelegramSource {
         cancel: &'a CancellationToken,
     ) -> SourceFuture<'a, Vec<SourceChat>> {
         Box::pin(async move {
+            self.flood_gate.wait(cancel).await?;
             let query = query
                 .map(|q| q.trim().to_lowercase())
                 .filter(|q| !q.is_empty());
             let mut iter = self.client.iter_dialogs();
             let mut out = Vec::new();
-            while let Some(dialog) = iter.next().await.map_err(map_invocation_error)? {
+            while let Some(dialog) = iter.next().await.map_err(|err| self.map_err(err))? {
                 if cancel.is_cancelled() {
                     return Err(SourceError::Cancelled);
                 }
@@ -332,16 +413,17 @@ impl ImportSource for TelegramSource {
         cancel: &'a CancellationToken,
     ) -> SourceFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
+            self.flood_gate.wait(cancel).await?;
             let peer_ref = self.peer_ref(chat_id).await?;
             // Most recent profile photo (works for users, groups, channels).
             let mut photos = self.client.iter_profile_photos(peer_ref);
-            let photo = photos.next().await.map_err(map_invocation_error)?;
+            let photo = photos.next().await.map_err(|err| self.map_err(err))?;
             let Some(photo) = photo else {
                 return Ok(None);
             };
             let mut iter = self.client.iter_download(&photo);
             let mut out = Vec::new();
-            while let Some(chunk) = iter.next().await.map_err(map_invocation_error)? {
+            while let Some(chunk) = iter.next().await.map_err(|err| self.map_err(err))? {
                 if cancel.is_cancelled() {
                     return Err(SourceError::Cancelled);
                 }
@@ -367,12 +449,13 @@ impl ImportSource for TelegramSource {
             if cancel.is_cancelled() {
                 return Err(SourceError::Cancelled);
             }
+            self.flood_gate.wait(cancel).await?;
             let peer_ref = self.peer_ref(chat_id).await?;
             let peer = self
                 .client
                 .resolve_peer(peer_ref)
                 .await
-                .map_err(map_invocation_error)?;
+                .map_err(|err| self.map_err(err))?;
             let is_forum = match &peer {
                 Peer::Group(group) => group_is_forum(group),
                 Peer::Channel(channel) => channel.raw.forum,
@@ -392,7 +475,7 @@ impl ImportSource for TelegramSource {
                     limit: 100,
                 })
                 .await
-                .map_err(map_invocation_error)?;
+                .map_err(|err| self.map_err(err))?;
             let tl::enums::messages::ForumTopics::Topics(topics) = result;
             Ok(topics
                 .topics
@@ -418,12 +501,13 @@ impl ImportSource for TelegramSource {
             if cancel.is_cancelled() {
                 return Err(SourceError::Cancelled);
             }
+            self.flood_gate.wait(cancel).await?;
             let peer_ref = self.peer_ref(chat_id).await?;
             let peer = self
                 .client
                 .resolve_peer(peer_ref)
                 .await
-                .map_err(map_invocation_error)?;
+                .map_err(|err| self.map_err(err))?;
             let Some(topic_id) = topic_id else {
                 return Ok(());
             };
@@ -448,7 +532,7 @@ impl ImportSource for TelegramSource {
                     topics: vec![topic_id as i32],
                 })
                 .await
-                .map_err(map_invocation_error)?;
+                .map_err(|err| self.map_err(err))?;
             let tl::enums::messages::ForumTopics::Topics(topics) = result;
             let exists = topics.topics.iter().any(|topic| match topic {
                 tl::enums::ForumTopic::Topic(topic) => i64::from(topic.id) == topic_id,
@@ -468,6 +552,7 @@ impl ImportSource for TelegramSource {
         cancel: &'a CancellationToken,
     ) -> SourceFuture<'a, FetchBatch> {
         Box::pin(async move {
+            self.flood_gate.wait(cancel).await?;
             let peer_ref = self.peer_ref(request.chat_id).await?;
             // NB: `iter_messages` has no server-side topic filter; raw
             // history is scanned and filtered locally. The raw scan is
@@ -484,7 +569,7 @@ impl ImportSource for TelegramSource {
             let mut max_scanned_id = request.after_id;
             let mut scanned: usize = 0;
             let mut has_more = false;
-            while let Some(message) = iter.next().await.map_err(map_invocation_error)? {
+            while let Some(message) = iter.next().await.map_err(|err| self.map_err(err))? {
                 if cancel.is_cancelled() {
                     return Err(SourceError::Cancelled);
                 }
@@ -528,12 +613,13 @@ impl ImportSource for TelegramSource {
             if attachment_index != 0 {
                 return Err(SourceError::NotFound);
             }
+            self.flood_gate.wait(cancel).await?;
             let peer_ref = self.peer_ref(chat_id).await?;
             let messages = self
                 .client
                 .get_messages_by_id(peer_ref, &[message_id as i32])
                 .await
-                .map_err(map_invocation_error)?;
+                .map_err(|err| self.map_err(err))?;
             let message = messages
                 .into_iter()
                 .next()
@@ -547,7 +633,7 @@ impl ImportSource for TelegramSource {
             let media = message.media().ok_or(SourceError::NotFound)?;
             let mut iter = self.client.iter_download(&media);
             let mut out = Vec::new();
-            while let Some(chunk) = iter.next().await.map_err(map_invocation_error)? {
+            while let Some(chunk) = iter.next().await.map_err(|err| self.map_err(err))? {
                 if cancel.is_cancelled() {
                     return Err(SourceError::Cancelled);
                 }
@@ -565,7 +651,12 @@ impl ImportSource for TelegramSource {
             if cancel.is_cancelled() {
                 return Err(SourceError::Cancelled);
             }
-            let user = self.client.get_me().await.map_err(map_invocation_error)?;
+            self.flood_gate.wait(cancel).await?;
+            let user = self
+                .client
+                .get_me()
+                .await
+                .map_err(|err| self.map_err(err))?;
             let display_name = [user.first_name(), user.last_name()]
                 .into_iter()
                 .flatten()
@@ -845,5 +936,77 @@ mod tests {
             peer_id: None,
         });
         assert!(!is_protected(&raw));
+    }
+
+    // ----- shared flood gate -----
+
+    #[test]
+    fn flood_gate_records_the_longest_window() {
+        let gate = FloodGate::default();
+        assert!(gate.remaining().is_none());
+        gate.observe(30);
+        let first = gate.remaining().expect("window active");
+        assert!(
+            first > Duration::from_secs(28) && first <= Duration::from_secs(30),
+            "window ~30s, got {first:?}"
+        );
+        // A shorter penalty never shortens an active window.
+        gate.observe(5);
+        let second = gate.remaining().expect("window active");
+        assert!(second >= first.saturating_sub(Duration::from_secs(1)));
+        // A longer penalty extends it.
+        gate.observe(120);
+        let third = gate.remaining().expect("window active");
+        assert!(third > Duration::from_secs(100), "extended, got {third:?}");
+    }
+
+    #[tokio::test]
+    async fn flood_gate_wait_blocks_until_the_window_elapses() {
+        let gate = FloodGate::default();
+        gate.observe(1);
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        gate.wait(&cancel).await.unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_secs(1),
+            "waited out the full window, elapsed {:?}",
+            start.elapsed()
+        );
+        assert!(gate.remaining().is_none());
+    }
+
+    #[tokio::test]
+    async fn flood_gate_wait_is_cancellation_aware() {
+        let gate = FloodGate::default();
+        gate.observe(30);
+        let cancel = CancellationToken::new();
+        let cancel2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel2.cancel();
+        });
+        let start = Instant::now();
+        let result = gate.wait(&cancel).await;
+        assert!(matches!(result, Err(SourceError::Cancelled)));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "cancel interrupts the gate wait, elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn flood_gate_expired_window_does_not_block() {
+        let gate = FloodGate::default();
+        gate.observe(1);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        gate.wait(&cancel).await.unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "expired window returns immediately, elapsed {:?}",
+            start.elapsed()
+        );
     }
 }
