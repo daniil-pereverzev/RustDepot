@@ -6,7 +6,9 @@ pub mod callback;
 pub mod handlers;
 pub mod keyboards;
 pub mod navigation;
+pub mod polling;
 pub mod rendering;
+pub mod send;
 pub mod states;
 
 mod context;
@@ -76,15 +78,16 @@ pub async fn run(config: Config, pool: sqlx::SqlitePool) -> Result<()> {
 
     let router = build_router();
 
-    tracing::info!("starting long polling");
-    let result = Dispatcher::builder()
+    // Long polling with strict RetryAfter/backoff compliance (see polling.rs):
+    // telers' own run_polling retries a 429 after its generic backoff delay
+    // instead of the retry_after Telegram asked for. Returns on a shutdown
+    // signal (Ctrl+C/SIGTERM) or when the listener dies.
+    let dispatcher = Dispatcher::builder()
         .main_router(router.configure_default())
-        .bot(bot)
+        .bot(bot.clone())
         .extension(app.clone())
-        .build()
-        .run_polling()
-        .await
-        .map_err(|e| crate::error::AppError::Internal(format!("polling failed: {e}")));
+        .build();
+    let result = polling::run(dispatcher, bot).await;
 
     // Polling ended (signal or error): release every module's runtime
     // resources before exiting. Persisted flags are preserved for next boot.

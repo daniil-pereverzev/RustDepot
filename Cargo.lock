@@ -2281,6 +2281,7 @@ dependencies = [
 name = "rustdepot"
 version = "0.5.1"
 dependencies = [
+ "anyhow",
  "dotenvy",
  "futures",
  "grammers-client",

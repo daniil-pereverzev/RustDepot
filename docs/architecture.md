@@ -40,6 +40,12 @@ src/
   localization/           embedded locales, override mirror, fallback, placeholders
   bot/
     mod.rs                router assembly, localization init, long-polling run loop
+    polling.rs            long-polling driver: strict RetryAfter waits, bounded
+                          exponential backoff, request pacing (telers' run_polling
+                          retries a 429 after its generic backoff instead of the
+                          retry_after Telegram asked for, so polling is driven here)
+    send.rs               bounded RetryAfter-aware Bot API sends (file delivery,
+                          callback answers, importer uploads)
     app_state.rs          shared state, runtime fallbacks, per-asset/localization locks
     branding.rs           embedded standard banners + content/bot-scoped cache keys
     callback.rs           THE callback codec (single system)

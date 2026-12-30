@@ -19,6 +19,7 @@ use crate::bot::branding::{BrandAsset, PhotoSource};
 use crate::bot::keyboards::custom_button_label;
 use crate::bot::rendering::localization::Footer;
 use crate::bot::rendering::rich;
+use crate::bot::send::send_bounded;
 use crate::services;
 use crate::services::emoji::DesignIcon;
 
@@ -651,7 +652,10 @@ pub async fn show(
 }
 
 /// Answer a callback query. Failures are logged, never propagated: answering
-/// must not break the underlying action.
+/// must not break the underlying action. This stays fail-fast on purpose:
+/// the answer is best-effort and time-boxed by Telegram, so waiting out a
+/// flood window here would only delay the actual action — not retrying at
+/// all never violates RetryAfter either.
 pub async fn answer_query(bot: &Bot, query_id: &str, text: Option<String>) {
     let mut request = AnswerCallbackQuery::new(query_id);
     if let Some(text) = text {
@@ -664,7 +668,8 @@ pub async fn answer_query(bot: &Bot, query_id: &str, text: Option<String>) {
 
 /// Deliver a stored file by telegram `file_id`.
 /// Photos are sent as photos; everything else as a document (telegram renders
-/// any file kind correctly through sendDocument).
+/// any file kind correctly through sendDocument). Rate limits and transient
+/// network errors are retried through the shared bounded policy.
 pub async fn send_file(
     bot: &Bot,
     chat_id: i64,
@@ -677,13 +682,13 @@ pub async fn send_file(
         if let Some(caption) = caption {
             request = request.caption(caption).parse_mode("HTML");
         }
-        bot.send(request).await?;
+        send_bounded(bot, request).await?;
     } else {
         let mut request = SendDocument::new(InputFile::id(file_id)).chat_id(chat_id);
         if let Some(caption) = caption {
             request = request.caption(caption).parse_mode("HTML");
         }
-        bot.send(request).await?;
+        send_bounded(bot, request).await?;
     }
     Ok(())
 }
